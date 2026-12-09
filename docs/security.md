@@ -148,7 +148,10 @@ The recommended deployment uses separate operating system identities for:
 - `pitgw`
 - `pitgw-rpc` and its Pi subprocesses
 
-Deployments choose service usernames, groups, UIDs and GIDs through the service manager or launcher. Application peer authorization separately uses the accounts configured in the adapter's [peer allowlist](configuration.md#51-socket-server-settings).
+Deployments choose service usernames, groups, UIDs and GIDs through the
+service manager or launcher. Application peer authorization uses the
+adapter's [peer allowlist](configuration.md#51-socket-server-settings)
+and the gateway's [expected adapter user](configuration.md#42-rpc-client-settings).
 
 Neither component requires root privileges during normal execution.
 
@@ -187,9 +190,12 @@ Unsafe paths, unexpected filesystem objects, and insecure ownership must be hand
 
 ### 8.3 Peer authentication
 
-On Linux, the adapter must authenticate connecting clients using `SO_PEERCRED`.
-
-Peer identity must be validated against administrator-configured authorized identities.
+Both endpoints must authenticate their peer using Linux `SO_PEERCRED`.
+The adapter checks the connecting UID against its configured gateway
+allowlist. The gateway verifies that the connected UID matches its
+configured adapter account before sending application data, including
+hello. Both sides fail closed if credentials are unavailable, invalid or
+unsupported by the platform.
 
 Filesystem permissions and peer credential validation are complementary controls.
 
@@ -199,9 +205,10 @@ The adapter must reject unauthorized connections before processing application m
 
 ### 8.4 Trust limitations
 
-Local peer authentication establishes the identity of the gateway process.
-
-It does not independently establish the identity of the originating Telegram user.
+Local peer authentication establishes the kernel-reported account identity.
+A matching UID gives no assurance about the executable or a process
+running under a compromised service account. Telegram identity remains
+an assertion from the authenticated gateway.
 
 The adapter must enforce session ownership and routing rules, but it necessarily trusts the authenticated gateway to provide accurate Telegram identity information.
 
@@ -247,7 +254,7 @@ Enabling this mode must generate a clear startup warning.
 
 Unrestricted mode must not disable:
 
-- Local client authentication.
+- Mutual local peer authentication.
 - Telegram authorization.
 - Structural message validation.
 - Session routing protections.
@@ -545,7 +552,10 @@ Additional controls may include:
 - Restricted network access.
 - Service-specific runtime directories.
 
-Socket permissions must be configured explicitly where shared group access is required.
+Socket permissions must be configured explicitly where shared group access
+is required. Keep the socket in an adapter-owned protected runtime
+directory that both services can traverse. Verify both peer checks with
+distinct service accounts before deploying. See the [Unix socket deployment guide](unix-transport.md).
 
 Hardening directives must be validated against the target environment, including LXC deployments and Pi's runtime requirements.
 

@@ -79,6 +79,7 @@ poll_timeout_seconds = 30
 
 [rpc]
 socket_path = "/path/to/pitgw.sock"
+expected_adapter_user = "example-adapter-user"
 connect_timeout_seconds = 5
 response_timeout_seconds = 10
 
@@ -115,10 +116,27 @@ Telegram usernames must not be used for authorization.
 | Setting | Default | Description |
 |---|---|---|
 | `socket_path` | Required | Unix socket location |
+| `expected_adapter_user` | Required | Exact operating system account name of the expected adapter |
 | `connect_timeout_seconds` | `5` | Socket connection timeout |
 | `response_timeout_seconds` | `10` | Timeout for RPC command acknowledgements and synchronous responses |
 
-The RPC response timeout must not be interpreted as the maximum duration of an agent operation.
+Resolve `expected_adapter_user` at configuration load using the same account
+lookup and validation as the adapter allowlist. Retain the resolved UID
+until configuration is loaded again. Direct numeric UIDs and group-based
+peer authorization are unsupported. Choose the actual service identity
+separately through the launcher. Sanitized inspection shows the configured
+account name and omits the resolved UID.
+
+The socket parent must be owned by the expected adapter account and
+protected against group and other write access. Ancestors must also
+meet the [transport's ownership and permission checks](unix-transport.md#filesystem-requirements).
+Inspection checks ancestry and any existing socket without connecting.
+The gateway rechecks the endpoint when connecting and verifies the
+adapter UID via Linux `SO_PEERCRED` before sending hello. An unsafe path,
+missing socket, mismatched UID or unavailable credential check prevents
+the connection from negotiating.
+
+The RPC response timeout bounds IPC delivery. The agent operation has a separate execution timeout.
 
 ### 4.3 Gateway storage
 
@@ -206,7 +224,7 @@ The Pi executable may be a native executable or an administrator-controlled wrap
 | `socket_mode` | `"0660"` | Socket filesystem permissions |
 | `socket_group` | Unset | Optional socket group |
 | `allowed_peer_users` | `[]` | Authorized operating system usernames |
-| `max_connections` | `1` | Maximum concurrent authenticated gateway connections, including handshakes |
+| `max_connections` | `1` | Maximum live or draining authenticated gateway connections, including handshakes |
 | `max_inflight_requests` | `32` | Maximum outstanding requests per negotiated connection |
 | `max_write_buffer_bytes` | `262144` | Maximum serialized output queued per connection, including LF |
 | `handshake_timeout_seconds` | `5` | Maximum time to complete IPC negotiation |
@@ -366,7 +384,7 @@ The gateway must not require direct access to this database.
 | `response_timeout_seconds` | `10` | RPC command response timeout |
 | `execution_timeout_seconds` | `300` | Maximum agent operation duration |
 | `cancel_timeout_seconds` | `10` | Maximum graceful cancellation duration |
-| `shutdown_timeout_seconds` | `10` | Maximum graceful process shutdown duration |
+| `shutdown_timeout_seconds` | `10` | Grace period for adapter transport shutdown and for native process shutdown, applied separately |
 
 These limits are initial engineering defaults and must be validated through integration and resource consumption tests.
 
@@ -431,6 +449,7 @@ Both executables must provide:
 | `--allow-user ID` | `telegram.allowed_user_ids` |
 | `--poll-timeout SECONDS` | `telegram.poll_timeout_seconds` |
 | `--socket PATH` | `rpc.socket_path` |
+| `--expected-adapter-user USER` | `rpc.expected_adapter_user` |
 | `--connect-timeout SECONDS` | `rpc.connect_timeout_seconds` |
 | `--response-timeout SECONDS` | `rpc.response_timeout_seconds` |
 | `--database PATH` | `storage.database_path` |

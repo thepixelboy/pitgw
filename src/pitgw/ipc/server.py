@@ -8,7 +8,13 @@ from typing import cast
 from uuid import uuid4
 
 from pitgw.config.models import AdapterConfig
-from pitgw.ipc.peer import Peer, PeerError, linux_peer, require_linux_peer_credentials
+from pitgw.ipc.peer import (
+    Peer,
+    PeerError,
+    PeerReader,
+    linux_peer,
+    require_linux_peer_credentials,
+)
 from pitgw.ipc.socket_path import BoundSocket
 from pitgw.ipc.wire import Wire
 from pitgw.protocol.correlation import OperationEvents, RequestSequence
@@ -25,6 +31,7 @@ from pitgw.protocol.schema import (
     StatusResult,
     ThinkingLevelsResult,
     negotiate,
+    parse_event,
     parse_hello,
     parse_request,
     parse_request_route,
@@ -46,7 +53,14 @@ type HandlerResult = (
 type Handler = Callable[
     [ConnectionContext, Request, Callable[[Event], None]], Awaitable[HandlerResult]
 ]
-type PeerReader = Callable[[socket.socket], Peer]
+
+
+class PreAdmissionError(Exception):
+    """A handler has established that it failed before committing any mutation."""
+
+
+class ShutdownError(OSError):
+    """Transport shutdown elapsed with unresolved tasks."""
 
 
 async def unavailable(
@@ -72,12 +86,18 @@ class _Connection:
         self.operations: dict[str, OperationEvents] = {}
         self.admitting = 0
         self.closed = False
+        self.started = False
         self.owner: asyncio.Task[None] | None = None
 
     def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
-        self.wire.close()
-        if self.owner is not None and self.owner is not asyncio.current_task():
+        if (
+            self.started
+            and self.owner is not None
+            and self.owner is not asyncio.current_task()
+        ):
             self.owner.cancel()
 
     def enqueue(self, value: object, *, completes_request: bool = False) -> None:
@@ -102,13 +122,14 @@ class _Connection:
         """Queue a correlated event after its admission response is queued."""
         if self.closed:
             return
-        tracker = self.operations.get(event["operation_id"])
         try:
-            if tracker is None:
-                raise ProtocolError("event has no admission")
-            tracker.accept(
+            event = parse_event(
                 event, max_text_bytes=self.config.limits.max_response_text_bytes
             )
+            tracker = self.operations.get(event["operation_id"])
+            if tracker is None:
+                raise ProtocolError("event has no admission")
+            tracker.accept_event(event)
             self.enqueue(event)
         except ProtocolError:
             self.close()
@@ -135,8 +156,14 @@ class _Connection:
         except TimeoutError:
             self.close()
             return
-        except Exception:
+        except PreAdmissionError:
             self.error(route, "internal_error", completes_request=True)
+            return
+        except Exception:
+            if request["method"] in ("status", "thinking_levels"):
+                self.error(route, "internal_error", completes_request=True)
+            else:
+                self.close()
             return
         if "code" in result:
             record = {**route, "type": "response", "ok": False, "error": result}
@@ -195,6 +222,9 @@ class _Connection:
     async def run(self) -> None:
         writer = None
         try:
+            self.started = True
+            if self.closed:
+                return
             async with asyncio.timeout(self.config.server.handshake_timeout_seconds):
                 hello = parse_hello(await self.wire.read(BOOTSTRAP_MAX_BYTES))
                 reply = negotiate(
@@ -210,20 +240,23 @@ class _Connection:
             pass
         finally:
             self.closed = True
-            tasks = set(self.inflight)
-            if writer is not None:
-                tasks.add(writer)
+            tasks = tuple(self.inflight)
             for task in tasks:
                 task.cancel()
-            self.wire.close()
+            try:
+                if writer is not None:
+                    writer.cancel()
+                    await asyncio.gather(writer, return_exceptions=True)
+            finally:
+                self.wire.close()
+                self.operations.clear()
+                while not self.queue.empty():
+                    self.queue.get_nowait()
+                self.buffered = 0
+            # Keep the connection slot until all its handlers have terminated.
+            # Server shutdown has its own deadline and reports unresolved work.
             if tasks:
-                await asyncio.wait(
-                    tasks, timeout=self.config.limits.shutdown_timeout_seconds
-                )
-            self.operations.clear()
-            while not self.queue.empty():
-                self.queue.get_nowait()
-            self.buffered = 0
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class AdapterServer:
@@ -244,8 +277,10 @@ class AdapterServer:
         self._connections: dict[asyncio.Task[None], _Connection] = {}
 
     async def __aenter__(self) -> "AdapterServer":
-        if self._listener is not None:
-            raise RuntimeError("server already started")
+        if self._listener is not None or any(
+            not task.done() for task in self._connections
+        ):
+            raise RuntimeError("server already started or still draining")
         if self._peer_reader is linux_peer:
             require_linux_peer_credentials()
         server = self.config.server
@@ -276,7 +311,7 @@ class AdapterServer:
                     sock.close()
                     continue
                 peer = self._peer_reader(sock)
-                if peer.uid not in allowed:
+                if not isinstance(peer, Peer) or peer.uid not in allowed:
                     sock.close()
                     continue
             except (OSError, PeerError):
@@ -294,7 +329,7 @@ class AdapterServer:
             task.exception()
 
     async def __aexit__(self, *exc: object) -> None:
-        listener, self._listener = self._listener, None
+        listener = self._listener
         accept, self._accept = self._accept, None
         tasks = set(self._connections)
         if accept is not None:
@@ -304,9 +339,15 @@ class AdapterServer:
             connection.close()
         try:
             if tasks:
-                await asyncio.wait(
+                _, pending = await asyncio.wait(
                     tasks, timeout=self.config.limits.shutdown_timeout_seconds
                 )
+                if pending:
+                    raise ShutdownError(
+                        "IPC shutdown incomplete; terminate the service "
+                        "if it remains running"
+                    )
         finally:
+            self._listener = None
             if listener is not None:
                 listener.close()

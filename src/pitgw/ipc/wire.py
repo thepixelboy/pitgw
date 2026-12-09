@@ -18,8 +18,9 @@ class Wire:
     async def read(self, limit: int) -> dict[str, object] | None:
         """Receive a frame, or return None for clean EOF."""
         loop = asyncio.get_running_loop()
+        scanned = 0
         while True:
-            end = self._buffer.find(b"\n")
+            end = self._buffer.find(b"\n", scanned)
             if end != -1:
                 if end > limit:
                     raise ProtocolError("frame byte limit exceeded")
@@ -35,6 +36,8 @@ class Wire:
                 data = await loop.sock_recv(
                     self.sock, min(8192, limit + 1 - len(self._buffer))
                 )
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError("partial IPC frame timed out")
             if not data:
                 if self._buffer:
                     raise ProtocolError("incomplete frame at EOF")
@@ -42,6 +45,7 @@ class Wire:
             if not self._buffer or b"\n" in data:
                 # Any suffix after a delimiter starts in this receive.
                 self._received_at = loop.time()
+            scanned = len(self._buffer)
             self._buffer.extend(data)
 
     async def send(self, frame: bytes) -> None:

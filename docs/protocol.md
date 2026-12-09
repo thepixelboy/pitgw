@@ -16,11 +16,15 @@ at any depth, non-finite numbers, trailing JSON values and incomplete
 frames. Split only on LF. Schema fields are closed, JSON booleans are
 distinct from integers, and an omitted field differs from a nullable field.
 
-The adapter checks socket permissions and Linux `SO_PEERCRED` before
-reading application data. `user_id` is a gateway assertion about a
+The adapter checks Linux `SO_PEERCRED` against its UID allowlist before
+reading application data. The gateway checks the socket path and Linux
+`SO_PEERCRED` against its configured adapter UID before sending any data,
+including hello. Failed identity checks close the connection without a
+protocol reply. A matching UID authenticates the peer account, with no
+guarantee about the executable or the integrity of a same-UID process.
+`user_id` is a gateway assertion about a
 Telegram user already authorized for a private chat. It is an integer in
-`1..9007199254740991`. Linux peer credentials authenticate the local
-gateway identity. A gateway trusted by the adapter can assert Telegram
+`1..9007199254740991`. A gateway trusted by the adapter can assert Telegram
 identities, so the adapter cannot independently detect impersonation by a
 compromised gateway. Use a protected socket parent and restrict write
 access to trusted deployment identities. Connection privileges are fixed
@@ -182,7 +186,7 @@ this event after its admission response:
 | `stale_session`, `stale_operation` | The caller's owned generation or operation precondition is stale. |
 | `recovery_required` | Session or child reconciliation prevents admission. |
 | `unavailable` | Required profile, snapshot or service state is unavailable. |
-| `internal_error` | The request failed before admission. If admission was committed, close the connection on delivery failure and let the gateway use status. |
+| `internal_error` | The request failed before admission or a read-only request failed. When mutation admission is committed or uncertain, close the connection on failure and let the gateway use status. |
 
 Reject malformed framing, envelopes, unknown top-level record kinds,
 unexpected directions, stale connection IDs, version mismatches, and
@@ -203,8 +207,9 @@ post-handshake record, and live requests per connection by
 `limits.response_timeout_seconds` for a stalled writer. If saturated,
 reject a well-formed request with `capacity` when there is space for the
 error. Otherwise close. Saturation is connection-local. Disconnected
-writers release their queues. The per-user slot remains supervised
-regardless of delivery.
+writers release their queues. A connection with unfinished request
+handlers counts against capacity until those handlers terminate. The
+per-user slot remains supervised regardless of delivery.
 
 Verify the serialized native request against `max_request_bytes` before
 dispatch. Enforce `max_event_bytes` per native stdout record and

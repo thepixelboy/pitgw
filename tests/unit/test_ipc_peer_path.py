@@ -126,3 +126,56 @@ def test_cleanup_preserves_replacement_socket(root: Path) -> None:
         assert path.exists()
     finally:
         replacement.close()
+
+
+@pytest.mark.parametrize("scenario", ["no-identity", "metadata", "replacement"])
+def test_failed_startup_closes_descriptors_and_only_unlinks_owned_entries(
+    root: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    path = root / "rpc"
+    original_entry: tuple[int, int] | None = None
+    opened: list[int] = []
+
+    def fail(listener: BoundSocket) -> None:
+        nonlocal original_entry
+        info = path.lstat()
+        original_entry = (info.st_dev, info.st_ino)
+        opened.extend((listener.sock.fileno(), listener._parent))
+        if listener._entry is not None:
+            opened.append(listener._entry)
+        raise OSError("synthetic private diagnostic")
+
+    with socket.socket(socket.AF_UNIX) as replacement:
+        if scenario == "no-identity":
+            monkeypatch.setattr(BoundSocket, "_capture_entry", fail)
+        else:
+
+            def failed_refresh(listener: BoundSocket, created: os.stat_result) -> None:
+                if scenario == "replacement":
+                    path.rename(root / "old")
+                    replacement.bind(str(path))
+                    replacement.listen(1)
+                fail(listener)
+
+            monkeypatch.setattr(BoundSocket, "_refresh", failed_refresh)
+
+        pinned = hasattr(os, "O_PATH")
+        expected = OSError if scenario == "metadata" and pinned else SocketPathError
+        with pytest.raises(expected) as exc:
+            BoundSocket(str(path), 0o600, None, 1)
+        if expected is SocketPathError:
+            assert "verify that no service owns" in str(exc.value)
+            assert "synthetic private diagnostic" not in str(exc.value)
+        for fd in opened:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        if scenario == "metadata" and pinned:
+            assert not path.exists()
+        else:
+            found = path.lstat()
+            assert (found.st_dev, found.st_ino) == original_entry
+        if scenario == "replacement":
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.connect(str(path))
+                caller, _ = replacement.accept()
+                caller.close()

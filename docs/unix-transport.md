@@ -1,10 +1,13 @@
 # Unix socket transport
 
-On Linux, start the Phase 2A listener with `pitgw-rpc --config PATH`.
+On Linux, start the adapter listener with `pitgw-rpc --config PATH`.
 The listener implements the [v1 IPC contract](protocol.md) and checks
 Linux `SO_PEERCRED` before reading the handshake. The configured UID
-allowlist authorizes the local connection. The request's Telegram user
-ID remains an assertion by that gateway. Supported and enabled methods
+allowlist authorizes the local connection. The gateway requires
+`rpc.expected_adapter_user` and verifies the adapter's kernel-reported
+UID before sending hello. Each identity check is mandatory and uses
+Linux `SO_PEERCRED`. The request's Telegram user ID remains an assertion
+by the authenticated gateway. Supported and enabled methods
 return `unavailable` until application handlers exist. Unsupported and
 disallowed methods receive the protocol's existing errors.
 
@@ -17,16 +20,24 @@ mode. The parent must exclude group and other write access. Ancestors
 must be root- or adapter-owned and protected against modification.
 Root-owned sticky ancestors such as a system temporary directory are
 accepted above the dedicated socket parent. Use a canonical path without
-symbolic links or parent traversal.
+symbolic links or parent traversal. The gateway checks that ancestry
+and verifies the expected adapter owns the socket. It rechecks the
+pathname after connecting, before negotiation. Keep both service
+configurations protected. A matching UID authenticates an account and
+provides no assurance about the executable or same-UID compromise.
 
 A listener refuses every existing entry at the configured name,
 including an apparently stale socket. There is no probe-and-unlink
 sequence. After verifying that no service owns a stale entry, a
 deployment administrator can remove it. Bind is exclusive. The listener
 applies and verifies permissions and any configured group before
-listening. During shutdown it removes the socket only if its device,
-inode and change timestamp still match the entry recorded at startup.
-Cleanup uses the original open directory descriptor.
+listening. On Linux the adapter pins the socket inode after bind and
+checks the current entry against it before cleanup. On development
+platforms without an inode pin, cleanup checks the recorded device,
+inode and change timestamp. Cleanup uses the original open directory
+descriptor. If startup cannot establish ownership, it preserves the
+entry and directs the operator to verify that no service owns it before
+removal.
 
 Unix pathname binding and identity-checked unlink are separate
 filesystem operations. The protection relies on trusted root and
@@ -37,21 +48,29 @@ gateway must have traversal access without parent-directory write
 access. Startup performs bounded local filesystem work without retries.
 A blocked filesystem syscall cannot be interrupted by an asyncio
 deadline. Use a local runtime directory with predictable filesystem
-behavior. Each service needs its own protected deployment configuration.
+behavior.
 
 ## Transport boundaries
 
 Request handlers receive authenticated connection context and a
 validated typed request. They run concurrently within connection
 capacity, so status and cancellation can run while other handlers wait.
-Normal handler exceptions map to a generic protocol error. A handler
-timeout or a malformed handler result closes the connection when safe
-admission cannot be established. Handler tasks must be cooperative with
-cancellation. A later phase must supervise committed operations outside
-the request task lifetime and keep them independent of disconnects.
-Handlers may publish an event after returning a successful admission
-and must supply the matching connection, request, user and operation
-identifiers. The transport validates their correlation and sequences.
+Read-only handler exceptions and explicit pre-admission failures can
+return a generic protocol error. A timeout, malformed result, or
+exception with uncertain mutation admission closes the connection.
+Disconnect cancels connection-owned handlers, and draining handlers
+retain their connection capacity until they finish. Shutdown closes the
+listener and reports failure if tasks remain after the configured
+grace period. Asyncio requires cooperative cancellation. Configure the
+service supervisor to terminate an instance that stays alive after
+reporting incomplete shutdown. A later phase must supervise committed
+operations independently of the connection and request task.
+
+Handlers may publish events after the transport enqueues their
+successful admission. The transport validates complete event envelopes,
+correlation and sequence, and closes the connection on malformed or
+premature publication. Keep the matching connection, request, user and
+operation identifiers on every event.
 
 The outgoing byte budget includes the frame currently being written.
 In-flight requests keep their slot until their response is written.
@@ -64,7 +83,10 @@ uncertain. Reconnect is explicit and never resends a prior request.
 
 The real-kernel credential tests run only on Linux. Tests on macOS use
 real local sockets with explicitly supplied credential doubles. The CLI
-has no credential substitution option. Linux deployment checks must
-still verify separate service identities, directory and group
-permissions, and the final service deployment. No Pi process, session
-database, or Telegram integration is started by Phase 2A.
+has no credential substitution option. On Linux verify both directions
+using separate service UIDs, the runtime directory's traversal and
+group permissions, and denied peers that have filesystem access but
+fail UID authorization. Verify the gateway sends zero bytes to a
+wrong-UID listener. Include inode-pinned cleanup and the chosen service
+supervisor in deployment validation. No Pi process, session database,
+or Telegram integration is started by this transport.

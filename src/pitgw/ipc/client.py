@@ -5,6 +5,14 @@ import socket
 from typing import Self, cast
 
 from pitgw.config.models import RPCClient
+from pitgw.ipc.peer import (
+    Peer,
+    PeerError,
+    PeerReader,
+    linux_peer,
+    require_linux_peer_credentials,
+)
+from pitgw.ipc.socket_path import check_gateway_socket_path
 from pitgw.ipc.wire import Wire
 from pitgw.policy import Method
 from pitgw.protocol.correlation import OperationEvents, PendingResponses
@@ -68,6 +76,8 @@ class UnixClient:
         self._write_lock = asyncio.Lock()
         self._events: asyncio.Queue[Event | None] = asyncio.Queue(max_events)
         self._closed = False
+        self._writer: asyncio.Task[None] | None = None
+        self._teardown: asyncio.Task[None] | None = None
         self._reader = asyncio.create_task(self._receive())
 
     @classmethod
@@ -75,11 +85,13 @@ class UnixClient:
         cls,
         settings: RPCClient,
         *,
+        expected_adapter_uid: int,
         max_frame_bytes: int = 65536,
         max_pending: int = 32,
         max_events: int = 32,
         max_prompt_bytes: int = 16384,
         max_text_bytes: int = 32768,
+        peer_reader: PeerReader = linux_peer,
     ) -> Self:
         """Connect and negotiate with local caps bounded by the advertised limit."""
         if (
@@ -96,11 +108,27 @@ class UnixClient:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connected = False
         try:
+            if peer_reader is linux_peer:
+                require_linux_peer_credentials()
+            if type(expected_adapter_uid) is not int or not (
+                0 <= expected_adapter_uid < 0xFFFFFFFF
+            ):
+                raise PeerError("an expected adapter account is required")
+            endpoint = check_gateway_socket_path(
+                settings.socket_path, expected_adapter_uid, required=True
+            )
             sock.setblocking(False)
             async with asyncio.timeout(settings.connect_timeout_seconds):
                 await asyncio.get_running_loop().sock_connect(
                     sock, settings.socket_path
                 )
+            peer = peer_reader(sock)
+            if not isinstance(peer, Peer) or peer.uid != expected_adapter_uid:
+                raise PeerError("unexpected adapter identity")
+            if endpoint != check_gateway_socket_path(
+                settings.socket_path, expected_adapter_uid, required=True
+            ):
+                raise PeerError("socket path changed during connection")
             wire = Wire(sock, settings.response_timeout_seconds)
             hello: Hello = {"type": "hello", "versions": [VERSION]}
             async with asyncio.timeout(settings.response_timeout_seconds):
@@ -168,13 +196,18 @@ class UnixClient:
                 self._requests[self._sequence] = (request, future)
                 self._sequence += 1
                 registered = True
-                await self._wire.send(frame)
+                self._writer = asyncio.create_task(self._wire.send(frame))
+                await asyncio.shield(self._writer)
+                self._writer = None
             async with asyncio.timeout(self._wire.timeout):
                 reply = await future
             if reply is None:
                 raise ConnectionFailure("adapter IPC response was lost")
             return reply
         except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if self._closed and current is not None and not current.cancelling():
+                raise ConnectionFailure("adapter IPC response was lost") from None
             if registered:
                 self._disconnect()
             raise
@@ -190,7 +223,7 @@ class UnixClient:
 
     def _accept_response(self, value: object) -> None:
         reply = self._pending.accept(value, max_text_bytes=self._max_text_bytes)
-        request, future = self._requests.pop(reply["id"])
+        request, future = self._requests[reply["id"]]
         if request["method"] in ("prompt", "new_session"):
             if reply["ok"]:
                 admission = cast(Admission, reply["result"])
@@ -200,6 +233,7 @@ class UnixClient:
                 self._operations[op] = OperationEvents(request, admission)
             else:
                 self._operation_slots -= 1
+        del self._requests[reply["id"]]
         if not future.done():
             future.set_result(reply)
 
@@ -209,7 +243,7 @@ class UnixClient:
         tracker = self._operations.get(operation)
         if tracker is None:
             raise ProtocolError("event has no admitted operation")
-        tracker.accept(event, max_text_bytes=self._max_text_bytes)
+        tracker.accept_event(event)
         if self._events.full():
             raise ProtocolError("client event buffer is full")
         self._events.put_nowait(event)
@@ -246,9 +280,7 @@ class UnixClient:
         if self._closed:
             return
         self._closed = True
-        self._wire.close()
-        if self._reader is not asyncio.current_task():
-            self._reader.cancel()
+        self._teardown = asyncio.create_task(self._stop_io(self._writer))
         for _, future in self._requests.values():
             if not future.done():
                 future.set_result(None)
@@ -258,7 +290,19 @@ class UnixClient:
         if not self._events.full():
             self._events.put_nowait(None)
 
+    async def _stop_io(self, writer: asyncio.Task[None] | None) -> None:
+        tasks = [self._reader]
+        if writer is not None:
+            tasks.append(writer)
+        for task in tasks:
+            task.cancel()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._wire.close()
+
     async def close(self) -> None:
         """Close the socket and wake pending readers without replay."""
         self._disconnect()
-        await asyncio.gather(self._reader, return_exceptions=True)
+        if self._teardown is not None:
+            await asyncio.shield(self._teardown)

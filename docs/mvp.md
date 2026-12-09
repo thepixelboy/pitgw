@@ -352,7 +352,7 @@ Mandatory controls include:
 - Separate service identities in the recommended deployment.
 - Credential separation.
 - Unix socket access controls.
-- Linux peer credential authentication.
+- Mutual Linux peer credential authentication before the IPC handshake.
 - RPC policy enforcement.
 - Structural input validation.
 - Session ownership enforcement.
@@ -568,7 +568,7 @@ No functional Telegram or Pi integration is required.
 ### Milestone 2 — RPC adapter
 
 - Implement Unix socket server.
-- Implement peer authentication.
+- Authenticate the gateway and adapter using Linux peer credentials.
 - Implement subprocess supervision.
 - Implement request correlation.
 - Implement session management.

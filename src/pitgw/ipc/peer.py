@@ -3,6 +3,7 @@
 import socket
 import struct
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 _UCRED = struct.Struct("=iII")
@@ -19,6 +20,9 @@ class Peer:
     pid: int
     uid: int
     gid: int
+
+
+type PeerReader = Callable[[socket.socket], Peer]
 
 
 def require_linux_peer_credentials() -> int:

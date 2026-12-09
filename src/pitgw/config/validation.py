@@ -79,18 +79,21 @@ def inherited_environment(
     return {name: source[name] for name in names if name in source}
 
 
+def resolve_peer(name: str, setting: str) -> int:
+    """Resolve an exact account name without echoing the supplied value."""
+    if not name or name.isdigit() or "\0" in name or any(c.isspace() for c in name):
+        raise ConfigError(f"{setting} requires exact account names")
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except (KeyError, OSError, UnicodeError):
+        raise ConfigError(f"{setting} contains an unresolved account") from None
+
+
 def resolve_peers(names: tuple[str, ...]) -> tuple[int, ...]:
     """Resolve exact account names and reject aliases of the same UID."""
     uids: list[int] = []
     for name in names:
-        if not name or name.isdigit() or "\0" in name or any(c.isspace() for c in name):
-            raise ConfigError("server.allowed_peer_users requires exact account names")
-        try:
-            uid = pwd.getpwnam(name).pw_uid
-        except (KeyError, OSError, UnicodeError):
-            raise ConfigError(
-                "server.allowed_peer_users contains an unresolved account"
-            ) from None
+        uid = resolve_peer(name, "server.allowed_peer_users")
         if uid in uids:
             raise ConfigError("server.allowed_peer_users contains a duplicate UID")
         uids.append(uid)
@@ -134,8 +137,9 @@ def check_path(path: str, setting: str, kind: str) -> None:
             if not target.is_dir() or not os.access(target, access):
                 raise ConfigError(f"{setting} must be an accessible directory")
         else:
-            access = os.X_OK if kind == "client socket" else os.W_OK | os.X_OK
-            if not target.parent.is_dir() or not os.access(target.parent, access):
+            if not target.parent.is_dir() or not os.access(
+                target.parent, os.W_OK | os.X_OK
+            ):
                 raise ConfigError(f"{setting} requires an accessible parent directory")
             try:
                 mode = target.lstat().st_mode

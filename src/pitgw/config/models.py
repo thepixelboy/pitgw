@@ -15,6 +15,7 @@ class Telegram:
 @dataclass(frozen=True)
 class RPCClient:
     socket_path: str
+    expected_adapter_user: str
     connect_timeout_seconds: float = 5
     response_timeout_seconds: float = 10
 
@@ -43,6 +44,7 @@ class GatewayConfig:
     storage: Storage
     limits: GatewayLimits
     logging: Logging
+    adapter_uid: int
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,11 @@ class OperationEvents:
     def accept(self, value: object, *, max_text_bytes: int) -> Event:
         """Require matching routing, ordered sequences and one terminal event."""
         event = parse_event(value, max_text_bytes=max_text_bytes)
+        self.accept_event(event)
+        return event
+
+    def accept_event(self, event: Event) -> None:
+        """Correlate an event whose envelope has already been validated."""
         if (
             self._finished
             or event["connection_id"] != self._connection
@@ -63,7 +68,6 @@ class OperationEvents:
                 raise ProtocolError("terminal result does not match admission")
             self._finished = True
         self._next += 1
-        return event
 
 
 class PendingResponses:

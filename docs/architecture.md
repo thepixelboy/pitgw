@@ -70,7 +70,7 @@ It must not launch Pi directly or require access to Pi credentials, configuratio
 The `pitgw-rpc` component is responsible for:
 
 - Unix socket lifecycle.
-- Local client authentication.
+- Mutual local peer authentication.
 - RPC message validation.
 - RPC policy enforcement.
 - Pi subprocess creation.
@@ -175,6 +175,10 @@ The RPC adapter must not import Telegram-specific modules.
 Communication between the gateway and the RPC adapter uses Unix domain stream sockets.
 
 Messages are encoded as UTF-8 JSON Lines.
+
+Both endpoints use Linux `SO_PEERCRED`. The adapter checks the gateway
+UID against its allowlist before reading. The gateway checks the adapter
+UID and protected socket path before sending hello.
 
 The transport must support:
 
@@ -352,6 +356,11 @@ Systemd is recommended but not required.
 Both executables must support direct execution.
 
 Deployment-specific usernames, groups, executable paths, working directories, credentials, socket paths, and session directories must be configurable.
+
+Set each service's account in the launcher. Independently configure the
+adapter's gateway allowlist and the gateway's expected adapter user.
+Give the gateway traversal and socket access through the protected
+runtime directory and its shared group. See the [Unix socket deployment guide](unix-transport.md).
 
 Installed application code and executable files must not be writable by unprivileged service identities in a hardened deployment.
 

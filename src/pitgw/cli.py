@@ -14,7 +14,7 @@ from pitgw.config.credentials import select_credential
 from pitgw.config.loading import effective_config, load_adapter, load_gateway
 from pitgw.config.models import AdapterConfig
 from pitgw.ipc.peer import PeerError
-from pitgw.ipc.server import AdapterServer
+from pitgw.ipc.server import AdapterServer, ShutdownError
 from pitgw.ipc.socket_path import SocketPathError
 from pitgw.policy import Mode
 
@@ -24,6 +24,7 @@ _COMMON = {
 }
 _GATEWAY = {
     "--socket": ("rpc.socket_path", str),
+    "--expected-adapter-user": ("rpc.expected_adapter_user", str),
     "--token-file": ("telegram.token_file", str),
     "--poll-timeout": ("telegram.poll_timeout_seconds", int),
     "--connect-timeout": ("rpc.connect_timeout_seconds", float),
@@ -147,6 +148,8 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
         parser.exit(2, f"{program}: Linux SO_PEERCRED is required\n")
     except SocketPathError as error:
         parser.exit(2, f"{program}: {error}\n")
+    except ShutdownError:
+        parser.exit(2)
     except OSError:
         parser.exit(
             2, f"{program}: Unix socket listener could not start or shut down safely\n"
@@ -164,13 +167,24 @@ async def _serve_adapter(config: AdapterConfig) -> None:
     owner = asyncio.current_task()
     if owner is None:
         raise RuntimeError("expected an asyncio task")
+    stopping = False
+
+    def request_shutdown() -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            owner.cancel()
+
     for signum in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(signum, owner.cancel)
+        loop.add_signal_handler(signum, request_shutdown)
     try:
         async with AdapterServer(config) as server:
             await server.serve()
     except asyncio.CancelledError:
         pass
+    except ShutdownError as error:
+        print(f"pitgw-rpc: {error}", file=sys.stderr, flush=True)
+        raise
     finally:
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(signum)

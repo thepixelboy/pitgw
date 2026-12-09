@@ -28,11 +28,13 @@ from pitgw.config.models import (
 from pitgw.config.validation import (
     check_path,
     resolve_group,
+    resolve_peer,
     resolve_peers,
     validate_environment,
     validate_pi_args,
     validate_socket_mode,
 )
+from pitgw.ipc.socket_path import check_gateway_socket_path
 from pitgw.policy import Mode, Policy
 
 MAX_USER_ID = 9007199254740991
@@ -151,9 +153,15 @@ def load_gateway(
     log = _logging(doc, values)
     _check_keys(values, set(), "CLI overrides")
     _check_path_collision(rpc.socket_path, storage.database_path, "rpc.socket_path")
-    check_path(rpc.socket_path, "rpc.socket_path", "client socket")
+    adapter_uid = resolve_peer(rpc.expected_adapter_user, "rpc.expected_adapter_user")
+    try:
+        check_gateway_socket_path(rpc.socket_path, adapter_uid)
+    except OSError:
+        raise ConfigError(
+            "rpc.socket_path requires protected ancestry and an adapter-owned socket"
+        ) from None
     check_path(storage.database_path, "storage.database_path", "database")
-    return GatewayConfig(telegram, rpc, storage, limits, log)
+    return GatewayConfig(telegram, rpc, storage, limits, log, adapter_uid)
 
 
 def load_adapter(

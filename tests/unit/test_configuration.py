@@ -34,7 +34,8 @@ def gateway_toml(tmp_path: Path) -> str:
 allowed_user_ids = [2, 3]
 poll_timeout_seconds = 42
 [rpc]
-socket_path = {json.dumps(str(tmp_path / "sock"))}
+socket_path = {json.dumps(str(tmp_path.resolve() / "sock"))}
+expected_adapter_user = {json.dumps(pwd.getpwuid(os.geteuid()).pw_name)}
 [storage]
 database_path = {json.dumps(str(tmp_path / "gw.sqlite3"))}
 """,
@@ -68,6 +69,7 @@ def test_gateway_precedence_and_independent_schema(gateway_toml: str) -> None:
     assert config.telegram.allowed_user_ids == (7,)
     assert config.telegram.poll_timeout_seconds == 9
     assert config.rpc.connect_timeout_seconds == 5
+    assert config.adapter_uid == os.geteuid()
     assert not Path(config.storage.database_path).exists()
     with pytest.raises(ConfigError, match="adapter contains an unknown setting"):
         load_adapter(gateway_toml)
@@ -99,6 +101,10 @@ def test_gateway_cli_list_semantics(
     settings = json.loads(output.out)
     assert settings["telegram"]["allowed_user_ids"] == expected
     assert settings["telegram"]["token_source"] == "environment"
+    assert (
+        settings["rpc"]["expected_adapter_user"] == pwd.getpwuid(os.geteuid()).pw_name
+    )
+    assert "adapter_uid" not in output.out + output.err
 
 
 def test_invalid_cli_and_argv_values_are_redacted(
@@ -476,3 +482,81 @@ def test_gateway_rejects_resolved_socket_database_collision(
     ):
         load_gateway(gateway_toml, {"storage.database_path": str(database)})
     assert not socket.exists()
+
+
+def test_expected_adapter_user_is_required_and_cli_overrides_toml(
+    gateway_toml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = Path(gateway_toml).read_text()
+    missing = "\n".join(
+        line
+        for line in config.splitlines()
+        if not line.startswith("expected_adapter_user")
+    )
+    path = write_config(tmp_path / "missing.toml", missing)
+    with pytest.raises(ConfigError, match=r"rpc\.expected_adapter_user is required"):
+        load_gateway(path)
+    unknown = "synthetic-unknown-adapter-name"
+    invalid_toml = write_config(
+        tmp_path / "invalid.toml",
+        config.replace("[rpc]", f'[rpc]\nother = "{unknown}"'),
+    )
+    with pytest.raises(ConfigError, match="rpc contains an unknown setting"):
+        load_gateway(invalid_toml)
+    with pytest.raises(ConfigError, match="unresolved account") as exc:
+        load_gateway(gateway_toml, {"rpc.expected_adapter_user": unknown})
+    assert unknown not in str(exc.value)
+
+    configured = config.replace(
+        next(
+            line
+            for line in config.splitlines()
+            if line.startswith("expected_adapter_user")
+        ),
+        f'expected_adapter_user = "{unknown}"',
+    )
+    path = write_config(tmp_path / "override.toml", configured)
+    real = pwd.getpwuid(os.geteuid()).pw_name
+    monkeypatch.setenv("PITGW_TELEGRAM_TOKEN", "123:synthetic-token-not-for-output")
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "pitgw",
+            "--config",
+            path,
+            "--expected-adapter-user",
+            real,
+            "--show-config",
+        ],
+    )
+    gateway_main()
+    output = capsys.readouterr()
+    assert json.loads(output.out)["rpc"]["expected_adapter_user"] == real
+    assert unknown not in output.out + output.err
+    assert "synthetic-token" not in output.out + output.err
+
+
+@pytest.mark.parametrize("value", ["123", " spaced", True, "", "\0"])
+def test_adapter_identity_forms_are_rejected(
+    gateway_toml: str,
+    value: object,
+) -> None:
+    with pytest.raises(ConfigError, match="rpc.expected_adapter_user"):
+        load_gateway(gateway_toml, {"rpc.expected_adapter_user": value})
+
+
+def test_gateway_inspection_rejects_unsafe_socket_ancestry(
+    gateway_toml: str,
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path.resolve() / "writable"
+    parent.mkdir()
+    parent.chmod(0o770)
+    with pytest.raises(
+        ConfigError, match="rpc.socket_path requires protected ancestry"
+    ):
+        load_gateway(gateway_toml, {"rpc.socket_path": str(parent / "rpc")})

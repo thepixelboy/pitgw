@@ -73,7 +73,7 @@ Do not assume how Pi was installed or configured.
 - Deny unauthorized Telegram users by default.
 - Use numeric Telegram identifiers for authorization.
 - Support private Telegram chats only within the MVP.
-- Authenticate Unix socket clients using filesystem permissions and Linux peer credentials.
+- Authenticate both Unix socket peers using protected filesystem paths and Linux peer credentials.
 - Keep Telegram credentials separate from Pi credentials.
 - Never pass secrets through command-line arguments.
 - Never expose secrets in logs, exceptions, diagnostics, or configuration output.
