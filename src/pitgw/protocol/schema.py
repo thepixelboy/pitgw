@@ -446,6 +446,18 @@ def _status(value: object, max_text_bytes: int) -> None:
     reason = obj["recovery_reason"]
     if reason is not None and reason not in get_args(RecoveryReason.__value__):
         raise ProtocolError("invalid recovery reason")
+    state = obj["state"]
+    active = obj["active"]
+    if state == "idle" and (
+        active is not None
+        or reason is not None
+        or obj["session_state"] == "recovery_required"
+    ):
+        raise ProtocolError(
+            "idle status cannot have an active operation or unresolved recovery"
+        )
+    if state in ("starting", "running", "settling", "cancelling") and active is None:
+        raise ProtocolError("operation state requires an active operation")
     if reason == "transcript_unusable" and (
         obj["session_state"] != "recovery_required"
         or obj["state"] != "failed"

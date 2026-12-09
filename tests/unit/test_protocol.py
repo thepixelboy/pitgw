@@ -381,3 +381,70 @@ def test_pending_responses_reject_replays_and_allow_out_of_order() -> None:
         with pytest.raises(ProtocolError):
             pending.accept(bad, max_text_bytes=64)
     assert not pending.accept(failure | {"id": 1}, max_text_bytes=64)["ok"]
+
+
+@pytest.mark.parametrize(
+    "state,has_active,session_state,reason,valid",
+    [
+        ("idle", False, None, None, True),
+        ("idle", False, "persisted", None, True),
+        ("idle", True, "persisted", None, False),
+        ("idle", False, "recovery_required", None, False),
+        ("idle", False, None, "cleanup_unverified", False),
+        ("starting", True, None, None, True),
+        ("starting", True, "recovery_required", None, True),
+        ("starting", False, None, None, False),
+        ("running", True, "provisional", None, True),
+        ("running", False, "persisted", None, False),
+        ("settling", False, "persisted", None, False),
+        ("cancelling", False, None, None, False),
+        ("cancelling", True, "recovery_required", None, True),
+        ("recovery", True, "persisted", "cleanup_unverified", True),
+        ("recovery", False, None, "interrupted_reconciling", True),
+        ("recovery", False, "recovery_required", "ownership_unverified", True),
+        ("failed", False, "persisted", None, True),
+        ("failed", True, None, "cleanup_unverified", True),
+        ("failed", False, "recovery_required", "transcript_unusable", True),
+        ("failed", True, "recovery_required", "transcript_unusable", False),
+    ],
+)
+def test_status_snapshot_semantics(
+    state: str,
+    has_active: bool,
+    session_state: str | None,
+    reason: str | None,
+    valid: bool,
+) -> None:
+    req = parse_request(
+        request() | {"method": "status", "params": {}}, max_prompt_bytes=64
+    )
+    generation = OP if session_state else None
+    status = {
+        "state": state,
+        "session_state": session_state,
+        "session_generation": generation,
+        "recovery_reason": reason,
+        "last": None,
+        "active": {
+            "operation_id": OP,
+            "session_generation": None,
+            "origin_id": 1,
+            "origin_connection_id": CID,
+        }
+        if has_active
+        else None,
+    }
+    response = {
+        "v": 1,
+        "type": "response",
+        "id": 1,
+        "user_id": 123,
+        "connection_id": CID,
+        "ok": True,
+        "result": status,
+    }
+    if valid:
+        assert parse_response(response, req, max_text_bytes=64)["ok"]
+    else:
+        with pytest.raises(ProtocolError):
+            parse_response(response, req, max_text_bytes=64)

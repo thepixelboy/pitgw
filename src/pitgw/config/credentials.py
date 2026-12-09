@@ -1,6 +1,7 @@
 """Gateway-only token selection with no network validation or fallback on errors."""
 
 import os
+import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from pathlib import Path
 from pitgw.config import ConfigError
 
 _MAX_TOKEN_BYTES = 4096
+_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
 
 
 class TokenSource(StrEnum):
@@ -47,7 +49,8 @@ def _token_file(path: Path, *, optional: bool) -> str | None:
             raw.extend(chunk)
         if len(raw) > _MAX_TOKEN_BYTES:
             raise ConfigError("telegram token file exceeds its byte limit")
-        token = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
+        text = raw.decode("utf-8")
+        token = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
     except (OSError, UnicodeError):
         raise ConfigError("telegram token file cannot be read") from None
     finally:
@@ -56,13 +59,10 @@ def _token_file(path: Path, *, optional: bool) -> str | None:
 
 
 def _validated(source: TokenSource, token: str) -> Credential:
-    if (
-        not token
-        or len(token) > _MAX_TOKEN_BYTES
-        or not token.isascii()
-        or not all(33 <= ord(character) <= 126 for character in token)
-    ):
-        raise ConfigError("telegram token must be a nonempty single ASCII token")
+    # Bot API tokens are URL path components. The client verifies authenticity
+    # during network initialization, which configuration inspection never calls.
+    if len(token) > _MAX_TOKEN_BYTES or not _TOKEN_PATTERN.fullmatch(token):
+        raise ConfigError("telegram token must match digits:URL-safe-secret syntax")
     return Credential(source, token)
 
 

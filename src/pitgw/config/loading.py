@@ -124,6 +124,13 @@ def _logging(doc: Mapping[str, object], overrides: dict[str, object]) -> Logging
     return settings
 
 
+def _check_path_collision(
+    socket_path: str, database_path: str, socket_key: str
+) -> None:
+    if os.path.realpath(socket_path) == os.path.realpath(database_path):
+        raise ConfigError(f"{socket_key} and storage.database_path must be distinct")
+
+
 def load_gateway(
     path: str | None = None, overrides: Mapping[str, object] | None = None
 ) -> GatewayConfig:
@@ -143,6 +150,7 @@ def load_gateway(
     limits = _section(GatewayLimits, doc, values, "limits")
     log = _logging(doc, values)
     _check_keys(values, set(), "CLI overrides")
+    _check_path_collision(rpc.socket_path, storage.database_path, "rpc.socket_path")
     check_path(rpc.socket_path, "rpc.socket_path", "client socket")
     check_path(storage.database_path, "storage.database_path", "database")
     return GatewayConfig(telegram, rpc, storage, limits, log)
@@ -195,15 +203,14 @@ def load_adapter(
     validate_environment(pi.inherit_environment)
     peer_uids = resolve_peers(server.allowed_peer_users)
     socket_gid = resolve_group(server.socket_group)
+    _check_path_collision(
+        server.socket_path, storage.database_path, "server.socket_path"
+    )
     check_path(server.socket_path, "server.socket_path", "server socket")
     check_path(pi.executable, "pi.executable", "executable")
     check_path(pi.working_directory, "pi.working_directory", "workspace")
     check_path(pi.session_directory, "pi.session_directory", "sessions")
     check_path(storage.database_path, "storage.database_path", "database")
-    if os.path.realpath(server.socket_path) == os.path.realpath(storage.database_path):
-        raise ConfigError(
-            "server.socket_path and storage.database_path must be distinct"
-        )
     return AdapterConfig(
         server,
         pi,

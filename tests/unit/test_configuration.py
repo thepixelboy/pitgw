@@ -88,7 +88,7 @@ def test_gateway_cli_list_semantics(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("PITGW_TELEGRAM_TOKEN", "synthetic-token-not-for-output")
+    monkeypatch.setenv("PITGW_TELEGRAM_TOKEN", "123:synthetic-token-not-for-output")
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.setattr(
         "sys.argv", ["pitgw", "--config", gateway_toml, "--show-config", *extra]
@@ -302,15 +302,16 @@ def protected_token(path: Path, content: str) -> None:
 def test_token_precedence_and_failure(tmp_path: Path) -> None:
     explicit = tmp_path / "explicit"
     systemd = tmp_path / "telegram-token"
-    fallback = "env-synthetic"
+    fallback = "123:env-synthetic"
     environ = {"CREDENTIALS_DIRECTORY": str(tmp_path), "PITGW_TELEGRAM_TOKEN": fallback}
     assert select_credential(None, environ).source is TokenSource.ENVIRONMENT
-    protected_token(systemd, "systemd-synthetic\r\n")
-    assert select_credential(None, environ).value == "systemd-synthetic"
-    protected_token(explicit, "explicit-synthetic\n")
+    protected_token(systemd, "123:systemd-synthetic\r\n")
+    assert select_credential(None, environ).value == "123:systemd-synthetic"
+    protected_token(explicit, "123:explicit-synthetic\n")
     selected = select_credential(str(explicit), environ)
     assert (
-        selected.source is TokenSource.FILE and selected.value == "explicit-synthetic"
+        selected.source is TokenSource.FILE
+        and selected.value == "123:explicit-synthetic"
     )
     assert selected.value not in repr(selected)
     explicit.chmod(0o644)
@@ -319,7 +320,7 @@ def test_token_precedence_and_failure(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="missing"):
         select_credential(str(tmp_path / "absent"), environ)
     protected_token(systemd, "")
-    with pytest.raises(ConfigError, match="nonempty"):
+    with pytest.raises(ConfigError, match="syntax"):
         select_credential(None, environ)
     with pytest.raises(ConfigError, match="requires"):
         select_credential(None, {})
@@ -407,3 +408,71 @@ def test_effective_values_are_validated_after_precedence(gateway_toml: str) -> N
     )
     with pytest.raises(ConfigError, match="unknown setting"):
         load_gateway(gateway_toml, {"telegram.poll_timeout_seconds": 9, "pi.args": []})
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "printable-arbitrary-secret",
+        "bot:synthetic",
+        ":synthetic",
+        "12:",
+        "１２:synthetic",
+        "12:secret/fragment",
+        "12:secret?query",
+        "12:secret:extra",
+        "12:secret with spaces",
+        "12:secret\n",
+        "12:secret\r",
+        "12:secret.ending",
+    ],
+)
+def test_token_syntax_rejects_and_redacts(token: str) -> None:
+    with pytest.raises(ConfigError, match="syntax") as exc:
+        select_credential(None, {"PITGW_TELEGRAM_TOKEN": token})
+    assert token not in str(exc.value)
+
+
+def test_token_syntax_has_no_undocumented_length_assumption() -> None:
+    for token in ("1:A", "123456789012345:_synthetic-Token09"):
+        assert select_credential(None, {"PITGW_TELEGRAM_TOKEN": token}).value == token
+
+
+def test_invalid_higher_priority_token_does_not_fall_back(tmp_path: Path) -> None:
+    explicit = tmp_path / "explicit"
+    systemd = tmp_path / "telegram-token"
+    environment = {
+        "CREDENTIALS_DIRECTORY": str(tmp_path),
+        "PITGW_TELEGRAM_TOKEN": "123:synthetic-env",
+    }
+    protected_token(explicit, "wrong-explicit-secret")
+    protected_token(systemd, "123:synthetic-systemd\n")
+    with pytest.raises(ConfigError, match="syntax") as exc:
+        select_credential(str(explicit), environment)
+    assert "wrong-explicit-secret" not in str(exc.value)
+    protected_token(systemd, "123:secret\r")
+    with pytest.raises(ConfigError, match="syntax"):
+        select_credential(None, environment)
+
+
+@pytest.mark.parametrize("aliases", ["identical", "parent-traversal", "symlink-parent"])
+def test_gateway_rejects_resolved_socket_database_collision(
+    gateway_toml: str, tmp_path: Path, aliases: str
+) -> None:
+    socket = tmp_path / "sock"
+    if aliases == "parent-traversal":
+        child = tmp_path / "existing"
+        child.mkdir()
+        database = child / ".." / socket.name
+    elif aliases == "symlink-parent":
+        alternate = tmp_path / "alternate"
+        alternate.symlink_to(tmp_path, target_is_directory=True)
+        database = alternate / socket.name
+    else:
+        database = socket
+    assert not socket.exists() and not database.exists()
+    with pytest.raises(
+        ConfigError, match=r"rpc\.socket_path and storage\.database_path"
+    ):
+        load_gateway(gateway_toml, {"storage.database_path": str(database)})
+    assert not socket.exists()

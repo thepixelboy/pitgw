@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace
 from importlib.metadata import version
@@ -94,12 +93,7 @@ def _parse(
         group.add_argument(
             clear, dest=setting, action="store_const", const=[], default=SUPPRESS
         )
-    parsed, extra = parser.parse_known_args()
-    if extra:
-        # Keep bare option names as diagnostics while omitting values and paths.
-        names = [name for name in extra if re.fullmatch(r"--[a-z][a-z-]{0,40}", name)]
-        message = "unrecognized arguments"
-        parser.error(f"{message}: {' '.join(names)}" if names else message)
+    parsed = parser.parse_args()
     raw = vars(parsed)
     values: dict[str, object] = {}
     for setting, kind in options.values():
@@ -151,9 +145,7 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
 class _SafeParser(ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse can embed a supplied value in errors about malformed switches.
-        if not message.startswith("unrecognized arguments"):
-            message = "invalid command-line options (see --help)"
-        super().error(message)
+        super().error("invalid command-line options (see --help)")
 
 
 def gateway_main() -> None:
