@@ -6,7 +6,9 @@ Telegram to Pi Agent through Pi's native RPC interface.
 Both commands support local configuration validation and sanitized inspection.
 Use the separate settings in [the configuration specification](docs/configuration.md).
 `--check-config` and `--show-config` run without starting Pi or connecting
-to Telegram. Service execution is planned for later milestones.
+to Telegram. On Linux, `pitgw-rpc --config PATH` starts the authenticated
+local listener. Adapter operations return `unavailable` until their
+application handlers are implemented. See the [socket deployment guide](docs/unix-transport.md).
 
 ## Local development
 

@@ -1,7 +1,9 @@
 """Independent console entry points and local configuration inspection."""
 
+import asyncio
 import json
 import os
+import signal
 import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace
 from importlib.metadata import version
@@ -10,6 +12,10 @@ from typing import NoReturn
 from pitgw.config import ConfigError
 from pitgw.config.credentials import select_credential
 from pitgw.config.loading import effective_config, load_adapter, load_gateway
+from pitgw.config.models import AdapterConfig
+from pitgw.ipc.peer import PeerError
+from pitgw.ipc.server import AdapterServer
+from pitgw.ipc.socket_path import SocketPathError
 from pitgw.policy import Mode
 
 _COMMON = {
@@ -129,17 +135,45 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
             config = load_adapter(args.config, overrides)
             if config.security.rpc.mode is Mode.UNRESTRICTED:
                 print("warning: unrestricted RPC policy selected", file=sys.stderr)
+            if not args.check_config and not args.show_config:
+                asyncio.run(_serve_adapter(config))
+                return
             effective = effective_config(config)
         else:
             gateway = load_gateway(args.config, overrides)
             credential = select_credential(gateway.telegram.token_file, os.environ)
             effective = effective_config(gateway, token_source=credential.source)
+    except PeerError:
+        parser.exit(2, f"{program}: Linux SO_PEERCRED is required\n")
+    except SocketPathError as error:
+        parser.exit(2, f"{program}: {error}\n")
+    except OSError:
+        parser.exit(
+            2, f"{program}: Unix socket listener could not start or shut down safely\n"
+        )
     except ConfigError as error:
         parser.exit(2, f"{program}: configuration error: {error}\n")
     if args.show_config:
         print(json.dumps(effective, ensure_ascii=True, indent=2, allow_nan=False))
     elif not args.check_config:
         parser.exit(2, f"{program}: service execution is not implemented\n")
+
+
+async def _serve_adapter(config: AdapterConfig) -> None:
+    loop = asyncio.get_running_loop()
+    owner = asyncio.current_task()
+    if owner is None:
+        raise RuntimeError("expected an asyncio task")
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, owner.cancel)
+    try:
+        async with AdapterServer(config) as server:
+            await server.serve()
+    except asyncio.CancelledError:
+        pass
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(signum)
 
 
 class _SafeParser(ArgumentParser):
