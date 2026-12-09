@@ -3,9 +3,10 @@
 PiTGW (Pi Telegram Gateway) is a self-hosted gateway being developed to connect
 Telegram to Pi Agent through Pi's native RPC interface.
 
-Milestone 0 provides two command-line scaffolds. Each supports help and
-version output. The gateway and RPC adapter will be implemented in later
-milestones.
+Both commands support local configuration validation and sanitized inspection.
+Use the separate settings in [the configuration specification](docs/configuration.md).
+`--check-config` and `--show-config` run without starting Pi or connecting
+to Telegram. Service execution is planned for later milestones.
 
 ## Local development
 

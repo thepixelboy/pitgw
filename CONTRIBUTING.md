@@ -19,8 +19,13 @@ uv run --locked pip-audit --strict --require-hashes --disable-pip -r .venv/audit
 uv build
 ```
 
-Tests run without bot tokens, provider credentials, or Pi. The dependency
-audit queries the Python Packaging Advisory Database through PyPI. Linux CI
+Tests use synthetic data without real bot tokens, provider credentials or Pi.
+The [pipe simulator](tests/fixtures/pi_rpc_simulator.py) covers deterministic
+scenarios inspired by the tagged Pi 1.8.0 research. Its transcripts and
+events are test fixtures. Real Pi behavior requires the separate runtime
+verification described in [the lifecycle specification](docs/session-lifecycle.md).
+
+The dependency audit queries the Python Packaging Advisory Database through PyPI. Linux CI
 runs the checks on Python 3.12, 3.13, and 3.14, and is the target for future
 Linux-specific integration and security coverage.
 

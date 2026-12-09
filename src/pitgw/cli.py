@@ -1,23 +1,166 @@
-"""Console entry points for the PiTGW scaffold."""
+"""Independent console entry points and local configuration inspection."""
 
-from argparse import ArgumentParser
+import json
+import os
+import re
+import sys
+from argparse import SUPPRESS, ArgumentParser, Namespace
 from importlib.metadata import version
+from typing import NoReturn
+
+from pitgw.config import ConfigError
+from pitgw.config.credentials import select_credential
+from pitgw.config.loading import effective_config, load_adapter, load_gateway
+from pitgw.policy import Mode
+
+_COMMON = {
+    "--database": ("storage.database_path", str),
+    "--log-level": ("logging.level", str),
+}
+_GATEWAY = {
+    "--socket": ("rpc.socket_path", str),
+    "--token-file": ("telegram.token_file", str),
+    "--poll-timeout": ("telegram.poll_timeout_seconds", int),
+    "--connect-timeout": ("rpc.connect_timeout_seconds", float),
+    "--response-timeout": ("rpc.response_timeout_seconds", float),
+    "--rate-limit-messages": ("limits.rate_limit_messages", int),
+    "--rate-limit-window": ("limits.rate_limit_window_seconds", float),
+    "--max-message-bytes": ("limits.max_message_bytes", int),
+}
+_ADAPTER = {
+    "--socket": ("server.socket_path", str),
+    "--socket-mode": ("server.socket_mode", str),
+    "--socket-group": ("server.socket_group", str),
+    "--max-connections": ("server.max_connections", int),
+    "--max-inflight-requests": ("server.max_inflight_requests", int),
+    "--max-write-buffer-bytes": ("server.max_write_buffer_bytes", int),
+    "--handshake-timeout": ("server.handshake_timeout_seconds", float),
+    "--pi-executable": ("pi.executable", str),
+    "--process-strategy": ("pi.process_strategy", str),
+    "--working-directory": ("pi.working_directory", str),
+    "--session-directory": ("pi.session_directory", str),
+    "--rpc-mode": ("security.rpc.mode", str),
+    "--prompt-profile": ("security.prompt.profile", str),
+    "--max-active-processes": ("limits.max_active_processes", int),
+    "--max-request-bytes": ("limits.max_request_bytes", int),
+    "--max-event-bytes": ("limits.max_event_bytes", int),
+    "--max-operation-output-bytes": ("limits.max_operation_output_bytes", int),
+    "--max-response-text-bytes": ("limits.max_response_text_bytes", int),
+    "--max-ipc-frame-bytes": ("limits.max_ipc_frame_bytes", int),
+    "--startup-timeout": ("limits.startup_timeout_seconds", float),
+    "--response-timeout": ("limits.response_timeout_seconds", float),
+    "--execution-timeout": ("limits.execution_timeout_seconds", float),
+    "--cancel-timeout": ("limits.cancel_timeout_seconds", float),
+    "--shutdown-timeout": ("limits.shutdown_timeout_seconds", float),
+}
+_GATEWAY_LISTS = (
+    ("--allow-user", "--clear-allowed-users", "telegram.allowed_user_ids", int),
+)
+_ADAPTER_LISTS = (
+    (
+        "--allow-peer-user",
+        "--clear-allowed-peer-users",
+        "server.allowed_peer_users",
+        str,
+    ),
+    ("--pi-arg", "--clear-pi-args", "pi.args", str),
+    ("--inherit-env", "--clear-inherit-environment", "pi.inherit_environment", str),
+    (
+        "--allow-rpc-command",
+        "--clear-additional-commands",
+        "security.rpc.additional_commands",
+        str,
+    ),
+)
 
 
-def _run_cli(program: str, description: str) -> None:
-    parser = ArgumentParser(prog=program, description=description)
+def _number(kind: type[int] | type[float], value: str, setting: str) -> int | float:
+    try:
+        return kind(value)
+    except (ValueError, OverflowError):
+        raise ConfigError(f"{setting} requires a numeric value") from None
+
+
+def _parse(
+    parser: ArgumentParser, *, adapter: bool
+) -> tuple[Namespace, dict[str, object]]:
+    options = _COMMON | (_ADAPTER if adapter else _GATEWAY)
+    lists = _ADAPTER_LISTS if adapter else _GATEWAY_LISTS
+    for flag, (setting, _) in options.items():
+        parser.add_argument(flag, dest=setting, default=SUPPRESS, metavar="VALUE")
+    for append, clear, setting, _ in lists:
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(append, dest=setting, action="append", default=SUPPRESS)
+        group.add_argument(
+            clear, dest=setting, action="store_const", const=[], default=SUPPRESS
+        )
+    parsed, extra = parser.parse_known_args()
+    if extra:
+        # Keep bare option names as diagnostics while omitting values and paths.
+        names = [name for name in extra if re.fullmatch(r"--[a-z][a-z-]{0,40}", name)]
+        message = "unrecognized arguments"
+        parser.error(f"{message}: {' '.join(names)}" if names else message)
+    raw = vars(parsed)
+    values: dict[str, object] = {}
+    for setting, kind in options.values():
+        if setting in raw:
+            values[setting] = (
+                raw[setting] if kind is str else _number(kind, raw[setting], setting)
+            )
+    for _, _, setting, kind in lists:
+        if setting in raw:
+            values[setting] = (
+                [_number(int, item, setting) for item in raw[setting]]
+                if kind is int
+                else raw[setting]
+            )
+    return parsed, values
+
+
+def _run_cli(program: str, description: str, *, adapter: bool) -> None:
+    parser = _SafeParser(prog=program, description=description, allow_abbrev=False)
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('pitgw')}"
     )
-    parser.parse_args()
-    parser.print_help()
+    parser.add_argument("--config", metavar="PATH")
+    inspection = parser.add_mutually_exclusive_group()
+    inspection.add_argument("--check-config", action="store_true")
+    inspection.add_argument("--show-config", action="store_true")
+    try:
+        args, overrides = _parse(parser, adapter=adapter)
+        if len(sys.argv) == 1:
+            parser.print_help()
+            return
+        if adapter:
+            config = load_adapter(args.config, overrides)
+            if config.security.rpc.mode is Mode.UNRESTRICTED:
+                print("warning: unrestricted RPC policy selected", file=sys.stderr)
+            effective = effective_config(config)
+        else:
+            gateway = load_gateway(args.config, overrides)
+            credential = select_credential(gateway.telegram.token_file, os.environ)
+            effective = effective_config(gateway, token_source=credential.source)
+    except ConfigError as error:
+        parser.exit(2, f"{program}: configuration error: {error}\n")
+    if args.show_config:
+        print(json.dumps(effective, ensure_ascii=True, indent=2, allow_nan=False))
+    elif not args.check_config:
+        parser.exit(2, f"{program}: service execution is not implemented\n")
+
+
+class _SafeParser(ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse can embed a supplied value in errors about malformed switches.
+        if not message.startswith("unrecognized arguments"):
+            message = "invalid command-line options (see --help)"
+        super().error(message)
 
 
 def gateway_main() -> None:
-    """Run the Telegram gateway command-line scaffold."""
-    _run_cli("pitgw", "PiTGW Telegram gateway (development scaffold).")
+    """Run local configuration inspection for the Telegram gateway."""
+    _run_cli("pitgw", "PiTGW Telegram gateway (development scaffold).", adapter=False)
 
 
 def rpc_main() -> None:
-    """Run the RPC adapter command-line scaffold."""
-    _run_cli("pitgw-rpc", "PiTGW RPC adapter (development scaffold).")
+    """Run local configuration inspection for the RPC adapter."""
+    _run_cli("pitgw-rpc", "PiTGW RPC adapter (development scaffold).", adapter=True)
