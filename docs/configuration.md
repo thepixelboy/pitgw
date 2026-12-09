@@ -161,6 +161,7 @@ handshake_timeout_seconds = 5
 
 [pi]
 executable = "/path/to/pi"
+process_strategy = "per_operation"
 args = []
 working_directory = "/path/to/workspace"
 session_directory = "/path/to/sessions"
@@ -188,7 +189,6 @@ response_timeout_seconds = 10
 execution_timeout_seconds = 300
 cancel_timeout_seconds = 10
 shutdown_timeout_seconds = 10
-idle_timeout_seconds = 900
 
 [logging]
 level = "INFO"
@@ -233,10 +233,16 @@ The configured service identity must have sufficient permissions to establish th
 | Setting | Default | Description |
 |---|---|---|
 | `executable` | Required | Absolute executable or wrapper path |
+| `process_strategy` | `"per_operation"` | Fresh child for each native operation. The only accepted MVP value. |
 | `args` | `[]` | Administrator-controlled extra arguments for the qualified Pi profile |
 | `working_directory` | Required | Pi working directory |
 | `session_directory` | Required | Adapter-managed session storage location |
 | `inherit_environment` | `[]` | Additional environment variable names permitted for inheritance |
+
+The reserved value `"persistent"` and all unknown strategy values fail
+configuration validation. The MVP has no idle-process timeout. A
+per-operation child is covered by startup, execution, cancellation and
+shutdown deadlines and is never retained between operations.
 
 PiTGW launches the absolute executable with a structured argument vector
 and its configured absolute working directory. The adapter supplies
@@ -361,7 +367,6 @@ The gateway must not require direct access to this database.
 | `execution_timeout_seconds` | `300` | Maximum agent operation duration |
 | `cancel_timeout_seconds` | `10` | Maximum graceful cancellation duration |
 | `shutdown_timeout_seconds` | `10` | Maximum graceful process shutdown duration |
-| `idle_timeout_seconds` | `900` | Idle subprocess lifetime |
 
 These limits are initial engineering defaults and must be validated through integration and resource consumption tests.
 
@@ -455,6 +460,7 @@ pitgw \
 | `--max-write-buffer-bytes BYTES` | `server.max_write_buffer_bytes` |
 | `--handshake-timeout SECONDS` | `server.handshake_timeout_seconds` |
 | `--pi-executable PATH` | `pi.executable` |
+| `--process-strategy STRATEGY` | `pi.process_strategy` |
 | `--pi-arg ARG` | `pi.args` |
 | `--working-directory PATH` | `pi.working_directory` |
 | `--session-directory PATH` | `pi.session_directory` |
@@ -474,7 +480,6 @@ pitgw \
 | `--execution-timeout SECONDS` | `limits.execution_timeout_seconds` |
 | `--cancel-timeout SECONDS` | `limits.cancel_timeout_seconds` |
 | `--shutdown-timeout SECONDS` | `limits.shutdown_timeout_seconds` |
-| `--idle-timeout SECONDS` | `limits.idle_timeout_seconds` |
 
 Examples:
 
@@ -665,7 +670,7 @@ Configuration tests must verify:
 - Missing credential handling.
 - Credential redaction.
 - Operating system identity resolution.
-- RPC policy validation.
+- RPC policy and process strategy validation. Reject the reserved strategy and obsolete idle-timeout settings.
 - Resource limit validation.
 - Safe handling of executable argument vectors.
 - Configuration inspection without service startup.

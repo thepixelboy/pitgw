@@ -232,7 +232,7 @@ Telegram user B --> PiTGW --> Pi process B --> Session B
 Telegram user C --> PiTGW --> Pi process C --> Session C
 ```
 
-Each admitted native operation gets a dedicated Pi subprocess for its user. It starts on demand and is retired through bounded shutdown before the next operation. The [session lifecycle](session-lifecycle.md) governs restoration and reconciliation between children.
+The MVP uses `per_operation`. Each admitted native operation gets a dedicated Pi subprocess for its user, started on demand and retired through bounded shutdown before the next operation. The [session lifecycle](session-lifecycle.md) governs restoration and reconciliation between children.
 
 Conversation history remains managed by Pi.
 
@@ -272,7 +272,11 @@ The [session lifecycle](session-lifecycle.md) defines separate child and
 operation state machines. A Pi child is tied to one admitted native
 operation. The adapter retains the slot through validated terminal evidence,
 bounded shutdown and storage reconciliation. Unconfirmed cleanup blocks
-further admission.
+further admission. Process supervision manages launch, bounded shutdown
+and containment evidence independently of socket and Telegram handling.
+Session ownership checks stay with the adapter's session logic. The MVP
+needs no process-strategy abstraction for future reuse. Persistent reuse
+would require separate evidence and review.
 
 The lifecycle implementation must prevent:
 
@@ -305,7 +309,7 @@ The gateway and RPC adapter must maintain separate persistence ownership.
 
 The gateway must not require direct access to the adapter's session database.
 
-Pi remains responsible for storing conversation history.
+Pi remains responsible for storing conversation history. The adapter can explicitly replace a damaged owned session after verifying ownership and cleanup, using fresh storage and preserving old evidence.
 
 Persistence operations must be atomic where required and safe across application restarts.
 
@@ -328,7 +332,7 @@ The architecture must tolerate:
 
 Transport reconnection may be automatic.
 
-Interrupted prompts must never be automatically replayed.
+Never automatically replay a prompt after interruption, a lost acknowledgement or lost delivery. Execution and Telegram delivery have separate outcomes. After reconnect, status can recover bounded terminal metadata only.
 
 An interrupted operation must not be reported as successfully completed without confirmation.
 

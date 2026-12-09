@@ -70,7 +70,7 @@ are excluded from the socket.
 | Core method | Exact params | Success result |
 | --- | --- | --- |
 | `prompt` | `text`, valid under the conversation profile, and `expected_generation`, nullable | Operation admission. |
-| `new_session` | `expected_generation`, nullable | Operation admission. |
+| `new_session` | `expected_generation`, nullable | Operation admission. Also supports eligible explicit replacement for `transcript_unusable`. |
 | `status` | Empty object | Current operation state, session state, session generation, active operation and latest terminal summary. |
 | `cancel` | `operation_id` and `session_generation` from the target admission, the latter nullable | `operation_id, session_generation, state` with state `cancelling`. It acknowledges a cancellation request. |
 
@@ -82,16 +82,23 @@ state `starting`. It records the adapter's admission, before native
 dispatch and independent of Pi's prompt acknowledgement. Enqueue the
 admission response before any event for that operation. Once admission
 is committed, delivery failure is a disconnect, even if the gateway
-received no response. Duplicate cancellation for the active matching
+received no response. For explicit damaged-session replacement, the
+adapter rechecks the supplied generation, verified ownership, confirmed
+cleanup and absence of unresolved execution when reserving the slot.
+No recovery flag or filesystem path is accepted. Duplicate cancellation for the active matching
 operation is accepted while cancelling. A request to cancel a different
 or completed operation receives `stale_operation` when an operation ID
 is supplied. With no active operation, the gateway can report that fact
 using `status` without attempting cancellation.
 
-`status` returns exactly `state, session_state, session_generation,
-active, last`. It reads adapter state and does not start Pi. `session_state`
+`status` returns `state, session_state, session_generation,
+recovery_reason, active, last` and optionally `model_label`. It reads adapter state and does not start Pi. `session_state`
 is `provisional`, `persisted`, `recovery_required`, or null for an
-absent association. `active` and `last` are nullable. Active fields are
+absent association. `recovery_reason` is null or one of
+`cleanup_unverified`, `ownership_unverified`, `interrupted_reconciling`
+and `transcript_unusable`. The [recovery classification](session-lifecycle.md#recovery-classification-and-explicit-replacement)
+defines precedence and admission. Only the last reason permits explicit
+replacement while the session needs recovery. `active` and `last` are nullable. Active fields are
 `operation_id, session_generation, origin_connection_id, origin_id`.
 The last terminal summary has those fields plus `outcome, reason,
 result_generation`, with the same meanings as the terminal event.
@@ -102,7 +109,7 @@ defined in [session lifecycle](session-lifecycle.md).
 
 ```json
 {"v":1,"type":"request","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":1,"user_id":123,"method":"status","params":{}}
-{"v":1,"type":"response","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":1,"user_id":123,"ok":true,"result":{"state":"idle","session_state":null,"session_generation":null,"active":null,"last":null}}
+{"v":1,"type":"response","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":1,"user_id":123,"ok":true,"result":{"state":"idle","session_state":null,"session_generation":null,"recovery_reason":null,"active":null,"last":null}}
 {"v":1,"type":"request","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":2,"user_id":123,"method":"prompt","params":{"text":"Explain the test result.","expected_generation":null}}
 {"v":1,"type":"response","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":2,"user_id":123,"ok":true,"result":{"operation_id":"98f2f258-144d-4987-9680-6a020e376d42","session_generation":null,"state":"starting"}}
 {"v":1,"type":"request","connection_id":"57e2df58-7fbe-41c5-9185-8774dfc45bd0","id":3,"user_id":123,"method":"cancel","params":{"operation_id":"98f2f258-144d-4987-9680-6a020e376d42","session_generation":null}}
@@ -210,7 +217,10 @@ the lifecycle's bounded termination and outcome rules. Drain stderr
 separately with bounded diagnostic storage. Raw Pi records never become
 IPC events.
 
-A socket disconnect does not cancel or replay admitted work. The adapter
+## Lost acknowledgements and response delivery
+
+An admitted operation may complete after a gateway disconnect. A socket
+disconnect does not cancel or replay admitted work. The adapter
 supervises it until terminal under its own deadlines. No event replay or
 reattachment is supported. A reconnect negotiates a fresh connection and
 uses `status` to reconcile, with the origin IDs when admission was
@@ -224,4 +234,20 @@ On adapter restart, treat any recorded unfinished operation as interrupted
 or uncertain, reconcile its child and session, and expose its terminal
 metadata through status. Latest terminal metadata is bounded to one
 summary per user, so absence of a match does not establish that work
-never ran. Answer text is never persisted for IPC redelivery.
+never ran. Answer text is never persisted for IPC redelivery. A successful
+operation may have no successful Telegram delivery, even if the gateway
+received the terminal event before disconnecting. A reconnect recovers
+only available metadata through status. It cannot retrieve the original
+answer text. If status matches an active operation, report that it is
+still in progress and do not resubmit it.
+
+When status matches the originating operation and confirms success but
+the response is unavailable locally, tell the user that execution
+completed and the response could not be recovered. If Telegram delivery
+cannot be established, say so without claiming the operation failed or
+the user never received it. If matching metadata reports failure,
+cancellation, interruption or uncertainty, relay that known outcome.
+If no matching active operation or terminal metadata remains, describe
+the outcome as unknown and explain that response text is unavailable.
+Never substitute another operation's metadata or response, and never
+replay a prompt to recover a lost acknowledgement or response.

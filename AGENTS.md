@@ -45,7 +45,7 @@ Verify Pi RPC behavior against the official documentation and supported Pi versi
 - Use Unix domain sockets for local interprocess communication.
 - Use UTF-8 JSON Lines for RPC communication.
 - Use Pi's native stdin/stdout RPC interface.
-- Keep Telegram integration independent from Pi process supervision.
+- Keep Pi process supervision independent from IPC, session ownership and Telegram handling. Use the MVP `per_operation` strategy without adding abstractions for future process reuse.
 - Support independent operating system identities for both services.
 - Never require root privileges during normal application execution.
 - Never require sudo for communication between components.
@@ -82,7 +82,7 @@ Do not assume how Pi was installed or configured.
 - Validate all messages crossing trust boundaries.
 - Enforce configurable resource and execution limits.
 - Treat Telegram messages, model output, RPC events, and tool output as untrusted data.
-- Never automatically replay interrupted prompts.
+- Never automatically replay prompts after interruption, a lost acknowledgement or lost response delivery.
 - Never allow security policies to be modified through Telegram or RPC requests.
 
 ## Configurable RPC policies
@@ -108,7 +108,7 @@ Do not silently modify the administrator's Pi tool configuration.
 - Prevent cross-user session selection, cancellation, and response routing.
 - Enforce one active operation per user as a mandatory invariant. The adapter owns operation state.
 - Do not queue additional prompts in the MVP.
-- Persist session associations across application restarts.
+- Persist session associations across application restarts. Allow explicit replacement of an owned damaged transcript only after ownership, execution and cleanup are reconciled. Preserve the prior transcript and recovery evidence.
 - Do not duplicate Pi's conversation history.
 - Clearly distinguish conversational isolation from operating system isolation.
 

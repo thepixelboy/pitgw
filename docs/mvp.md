@@ -123,12 +123,12 @@ Pi subprocesses must be created on demand.
 Requirements:
 
 - Configurable maximum number of active processes.
-- Configurable idle process timeout.
+- A fresh child per operation under the `per_operation` strategy, bounded by startup, execution, cancellation and shutdown deadlines.
 - Safe session restoration.
 - Bounded process startup and shutdown.
 - Cleanup of abandoned or failed subprocesses.
 
-Idle process termination must not delete persistent conversation history.
+Process shutdown must preserve persistent conversation history. Persistent process reuse is outside the MVP.
 
 ### FR-008 — Concurrency
 
@@ -169,6 +169,10 @@ Requirements:
 - Preserve valid session associations.
 - Never automatically replay interrupted prompts.
 - Never report an unknown operation outcome as successful.
+- Distinguish execution results from Telegram delivery. If a response was
+  lost, report the known execution outcome and explain that the response
+  text cannot be recovered through IPC. If outcome metadata is unavailable,
+  report an unknown outcome and suppress automatic replay.
 
 ### FR-011 — Telegram update deduplication
 
@@ -221,7 +225,12 @@ Expected behavior:
 - Verify authorization.
 - Create a new session using the supported Pi mechanism.
 - Update the persistent session association safely.
-- Preserve previous conversation history unless explicitly configured otherwise in a future feature.
+- Preserve the previous transcript and available recovery evidence.
+- If an owned transcript is damaged, allow explicit replacement after
+  ownership, cleanup and absence of unresolved execution are verified.
+  Start a fresh conversation without opening the damaged transcript.
+  Explain through status and the replacement result that old context will
+  be unavailable in the new conversation.
 - Reject the command while an agent operation is active and instruct the user to cancel or wait.
 - Never affect another user's session.
 
@@ -592,6 +601,7 @@ No functional Telegram or Pi integration is required.
 - Validate real Telegram interactions.
 - Measure resource consumption.
 - Validate systemd hardening.
+- Measure Pi startup, transcript restoration and extension initialization overhead.
 - Resolve documented compatibility issues.
 
 ### Milestone 6 — Release preparation

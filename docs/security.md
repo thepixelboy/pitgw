@@ -359,6 +359,10 @@ The RPC adapter is the authoritative owner of session associations.
 Session-related RPC commands must not bypass adapter-managed ownership checks, regardless of the configured RPC policy.
 
 Session associations must be persisted safely and updated atomically where required.
+Explicit replacement after transcript damage requires verified ownership,
+confirmed process and descendant cleanup and no unresolved execution.
+Use fresh adapter-owned storage and retain the prior transcript and
+recovery evidence. Ownership or cleanup uncertainty blocks replacement.
 
 ### 13.1 Isolation limitations
 
@@ -440,7 +444,6 @@ PiTGW must enforce configurable limits for:
 - Agent execution time.
 - Cancellation time.
 - Process shutdown time.
-- Process inactivity.
 
 One active operation per user is a mandatory invariant. Buffers, pending requests, and event queues must remain bounded.
 
@@ -452,7 +455,9 @@ Operating system resource limits should complement application-level limits.
 
 ## 17. Replay and cancellation safety
 
-Interrupted prompts must never be automatically replayed.
+Never automatically replay a prompt after interruption, lost admission
+acknowledgement or lost response delivery. Recover status metadata where
+available. Successful execution does not establish Telegram delivery.
 
 Telegram update deduplication must be persistent across application restarts.
 

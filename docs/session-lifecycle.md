@@ -25,14 +25,16 @@ stopping children. Failed cleanup does not return the permit.
 | `settling` | Evidence is a terminal candidate. Drain and validate native evidence through child shutdown, then verify the resulting association and commit terminal metadata. | `idle`, `cancelling` before the terminal commit, `recovery`, `failed` |
 | `cancelling` | Cancellation won the race with terminal commit. Close native admission, attempt timed native cancellation as applicable, and supervise shutdown. Suppress successful text delivery. | `idle`, `recovery`, `failed` |
 | `recovery` | Child generation invalidated or association uncertain. Keep admission closed, prove cleanup and reconcile durable state. | `idle` after verification, `failed` if automatic reconciliation cannot proceed |
-| `failed` | Admission remains closed because the session, configured profile or child cannot be used safely. A terminal summary can already exist. | `recovery` after a trusted change or administrator intervention |
+| `failed` | Ordinary admission remains closed because the session, configured profile or child cannot be used safely. A terminal summary can already exist. | `recovery` after a trusted change, or `starting` for eligible explicit transcript replacement |
 
 A known pre-dispatch failure with no unresolved child or session issue may
 settle as `failed` outcome and return to `idle`. State `failed`
 represents an ongoing block, independent of the operation outcome.
-The slot is released only after the terminal summary is committed and
-the user is eligible for another operation. The adapter can emit a
-terminal outcome while the user remains in recovery or failed state.
+Commit the terminal summary before retiring an operation. Retiring a
+finished operation does not reopen admission while execution or cleanup
+remains unresolved. When reconciliation leaves only verified owned
+transcript damage, the adapter can report `failed` with no active
+operation and admit the explicit replacement described below.
 Read-only status never transitions an operation or starts a process.
 
 Subprocess states are `stopped → starting → ready → stopping → reaped`.
@@ -88,10 +90,17 @@ The process boundary prevents later reuse of that child for a different
 operation. It cannot retroactively prevent side effects during shutdown
 or prove that a detached process or external tool actually stopped.
 Check cleanup using the verified deployment mechanism and fail closed
-when it cannot establish that the covered processes stopped. The fresh
-child design makes startup cost and clean transcript restoration part
-of the capability test. The idle timeout is an upper bound for any
-spawned child awaiting work and does not permit reuse across admissions.
+when it cannot establish that the covered processes stopped. The MVP
+`per_operation` strategy leaves no idle child between admissions. Startup,
+execution, cancellation and shutdown deadlines cover all child phases, so
+there is no independent idle timeout. Process supervision manages launch,
+termination and cleanup evidence separately from session ownership and IPC.
+Keep the MVP implementation specific to `per_operation`.
+
+`persistent` is reserved for a future design and fails MVP configuration
+validation. Reuse would require demonstrated lifecycle attribution,
+extension quiescence, cancellation, session ownership and independent
+process and descendant cleanup while retaining all existing invariants.
 
 ## Cancellation, timeouts and outcomes
 
@@ -127,7 +136,7 @@ only for success. Only a successful prompt delivers text.
 | --- | --- | --- |
 | `succeeded` | Attributable successful completion and recovered or committed session, proved through the normal exit boundary. | null |
 | `failed` | Known startup, native preflight or operation failure, known veto or exceeded output budget with safe termination and reconciliation. | `startup_failed`, `preflight_rejected`, `native_failure`, `session_vetoed`, `output_limit` |
-| `cancelled` | Cancellation won before dispatch, or the dispatched operation has attributable abort evidence plus verified shutdown and reconciliation. | `cancel_requested` |
+| `cancelled` | Cancellation won before dispatch, dispatched work has attributable abort evidence plus verified shutdown and reconciliation, or an explicit fresh replacement was discarded before commit with cleanup and no unresolved execution verified. | `cancel_requested` |
 | `interrupted` | Supervision ended the operation or detected child exit without a valid completion candidate, and termination and session identity are verified. No answer is available. Prior side effects may remain. | `process_exit`, `deadline_exceeded`, `adapter_restart` |
 | `uncertain` | Execution, attribution, descendant cleanup or session integrity cannot be established. Never deliver a candidate answer. | `protocol_violation`, `completion_unverified`, `cancellation_unverified`, `cleanup_unverified`, `session_inconsistent`, `replacement_unverified`, `adapter_restart` |
 
@@ -193,17 +202,60 @@ profile. If that deployment cannot establish pathname safety, keep
 restoration disabled. A trusted storage backup or migration that changes
 object identity requires operator reconciliation.
 
+## Recovery classification and explicit replacement
+
+Expose one recovery reason in status. If several apply, use the first
+applicable row. Re-evaluate the reason whenever evidence changes.
+
+| Status reason | Evidence and admission |
+| --- | --- |
+| `cleanup_unverified` | Previous process cleanup, descendant cleanup or cessation of prior execution remains unresolved. Block all mutation. |
+| `ownership_unverified` | The adapter cannot verify the user association or its protected storage ownership. Block all mutation. |
+| `interrupted_reconciling` | An interrupted operation or replacement is reconcilable but checks are pending. Block mutation during checks. If the committed session verifies, return to idle and restore it exactly on a later request. Never replay the operation. |
+| `transcript_unusable` | An owned transcript is missing, corrupt or inconsistent. Cleanup is confirmed, ownership is verified independently of the transcript, and there is no active operation or unresolved execution. Block prompts and allow only an explicit, generation-matched `new_session`. |
+
+Return a null reason when no row applies, including failures limited to
+an unavailable execution profile. In the eligible case, report
+`session_state: "recovery_required"`, `state: "failed"` and
+`active: null`. A prompt receives `recovery_required`. If the gateway
+shows the recoverable option, tell the user that `/new` starts with
+empty context and leaves prior transcript and evidence in storage.
+That conversation cannot be resumed through the gateway after explicit
+abandonment. Explain when process cleanup or ownership blocks replacement.
+No separate administrative recovery subsystem is needed in the MVP.
+
+Recheck the reason and expected generation atomically with reservation.
+Create and record a fresh, empty adapter-owned session directory under
+the user's protected storage, distinct from the damaged transcript's
+directory. Start the qualified profile with this directory as its
+`--session-dir` and no restore selector or parent reference. Use the
+verified fresh launch as the replacement. Do not call native
+`new_session` on the damaged session or open, resolve through, trust,
+repair, rename or delete its transcript for replacement. Check the
+reported new locator against the fresh directory. After verified child
+shutdown, commit the new association with a new generation and the
+appropriate persistence state. Record any new storage locator from the
+adapter's intent, never from caller input.
+
 ## Atomic updates and restart recovery
 
-For `new_session`, preserve the old owned association. The adapter
+For all `new_session` paths, preserve the old owned association until commit. The adapter
 records a replacement intent with that association, expected generation
-and new adapter session ID. If an owned session exists, restore it as
+and new adapter session ID. For an eligible damaged session, the intent also records the new directory. If a valid owned session exists, restore it as
 appropriate and use native `new_session` without `parentSession`, then
 verify the reported fresh session identity. With no existing session, a
 verified fresh launch can allocate the first association. A native
 `cancelled: true` is a veto. Retain the old association if it still
 verifies and produce `failed/session_vetoed`. An inconsistent veto
 enters recovery. Never promote a reported filename without file evidence.
+
+For explicit replacement of a damaged transcript, cancellation before
+commit suppresses publication of the fresh association and shuts down
+any candidate child within the normal budgets. Keep the prior association
+in `recovery_required` and preserve candidate files. Report cancellation
+only if cleanup and absence of unresolved execution can be verified.
+Otherwise report uncertainty and block admission. If commit won the
+race, the new generation remains authoritative and cancellation is stale.
 
 Commit the new association, its persistence state, operation summary,
 and intent removal together in a durable SQLite transaction conditional
@@ -223,10 +275,15 @@ The prior association remains authoritative if replacement never committed.
 Use it only if it can be verified and no uncertain mutation could have
 affected it. Otherwise mark `recovery_required`. A replacement committed
 with its terminal metadata remains authoritative, even if the gateway
-missed its event. When recovery is ambiguous, require administrator
-reconciliation. The policy for operator recovery tooling and orphan
-transcript retention needs a later review. The gateway uses IPC status
-and never resends the interrupted request.
+missed its event. For an uncommitted explicit replacement of a damaged
+transcript, reconcile the intent and candidate child without opening the
+damaged transcript. After verified cleanup, keep the old association
+in `recovery_required` and preserve candidate files without adopting
+them. The user can explicitly request replacement again only after
+the previous attempt is reconciled. If ownership, cleanup or execution
+remains unresolved, keep mutation blocked. Orphan transcript retention
+policy remains for later review. The gateway uses IPC status and never
+resends the interrupted request.
 
 ## Verification before real Pi traffic
 
@@ -239,6 +296,9 @@ native vetoes, lazy file creation and exact restore, post-settlement
 extension work, late UI, and bounded cancellation and cleanup with
 harmless descendants under both systemd and direct execution. Check
 session pathname safety and use two synthetic users to prove correct
-routing. Measure startup overhead and adjust engineering limits through
-configuration review. No claims of runtime verification follow from
+routing. Test explicit replacement without opening the damaged transcript,
+blocked cleanup and ownership cases, and cancellation and restart on both
+sides of replacement commit. During deployment validation measure startup,
+transcript restoration and extension initialization overhead, then assess
+the engineering limits. No claims of runtime verification follow from
 these design rules.
