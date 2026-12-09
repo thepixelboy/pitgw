@@ -5,6 +5,8 @@ slot. The gateway treats [IPC v1](protocol.md) admission, events and
 status as authoritative. Pi 1.8.0 lifecycle signals and failure cases
 are documented in the [tagged research](pi-rpc-research.md).
 These are design rules with runtime verification gates.
+The [session registry](session-registry.md) documents the Phase 2B
+persistence implementation and the contract for process supervision.
 
 ## Operation state and child state
 

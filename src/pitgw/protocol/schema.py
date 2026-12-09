@@ -414,12 +414,17 @@ def parse_request(value: object, *, max_prompt_bytes: int) -> Request:
     return cast(Request, obj)
 
 
+def valid_outcome_reason(outcome: str, reason: str | None) -> bool:
+    """Check the shared terminal outcome vocabulary."""
+    return outcome in _OUTCOME_REASONS and reason in _OUTCOME_REASONS[outcome]
+
+
 def _terminal(obj: dict[str, object]) -> None:
     outcome = _string(obj["outcome"])
     reason = obj["reason"]
     if reason is not None:
         reason = _string(reason)
-    if outcome not in _OUTCOME_REASONS or reason not in _OUTCOME_REASONS[outcome]:
+    if not valid_outcome_reason(outcome, reason):
         raise ProtocolError("invalid outcome or reason")
     _uuid(obj["result_generation"], nullable=True)
 
