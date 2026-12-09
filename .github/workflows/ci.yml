@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: latest-known
+          version: "0.13.5"
           require-checksums: true
       - run: uv sync --locked
       - run: uv run --locked ruff check
@@ -36,10 +36,17 @@ jobs:
         run: |
           uv export --locked --no-emit-project -o .venv/audit-requirements.txt
           uv run --locked pip-audit --strict --require-hashes --disable-pip -r .venv/audit-requirements.txt
-      - run: uv build
-      - name: Smoke-test console entry points
+      - name: Build and smoke-test the wheel
         run: |
-          uv run --locked pitgw --help
-          uv run --locked pitgw --version
-          uv run --locked pitgw-rpc --help
-          uv run --locked pitgw-rpc --version
+          wheel_test_dir=$(mktemp -d)
+          uv build --out-dir "$wheel_test_dir/dist"
+          uv venv --python "$UV_PYTHON" "$wheel_test_dir/venv"
+          wheel_python="$wheel_test_dir/venv/bin/python"
+          uv export --locked --no-dev --no-emit-project -o "$wheel_test_dir/runtime.txt"
+          uv pip install --python "$wheel_python" --require-hashes -r "$wheel_test_dir/runtime.txt"
+          uv pip install --python "$wheel_python" --no-deps "$wheel_test_dir"/dist/*.whl
+          uv pip check --python "$wheel_python"
+          "$wheel_test_dir/venv/bin/pitgw" --help
+          "$wheel_test_dir/venv/bin/pitgw" --version
+          "$wheel_test_dir/venv/bin/pitgw-rpc" --help
+          "$wheel_test_dir/venv/bin/pitgw-rpc" --version

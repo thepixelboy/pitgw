@@ -15,11 +15,39 @@ dist/
 coverage.xml
 htmlcov/
 
-# Local configuration and state
+# Local credentials and private keys
 .env
 .env.*
 !.env.example
+credentials/
+secrets/
+credentials.toml
+secrets.toml
+*.secret
+*.token
+*-token
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+
+# Local deployment configuration
+/deploy/local/
+gateway.toml
+rpc.toml
+!/examples/config/gateway.toml
+!/examples/config/rpc.toml
 *.local.toml
+*.local.conf
+*.local.service
+*.local.yaml
+*.local.yml
+
+# Local state
 *.sqlite3
 *.sqlite3-*
 *.sock

@@ -207,7 +207,10 @@ Do not disable or weaken security checks to make tests pass.
 - Report unresolved issues, assumptions, security implications, and test failures.
 - Never claim that a test passed unless it was actually executed.
 
-Do not publish packages, push changes to remote repositories, create releases, or modify production deployments without explicit authorization.
+Local Git commits are permitted after completing and verifying approved tasks.
+
+Explicit authorization is required for remote pushes, publications, releases,
+destructive Git operations, and production deployment changes.
 
 ## Definition of done
 
