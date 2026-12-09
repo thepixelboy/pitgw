@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Python ${{ matrix.python }} on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+      - run: uv sync --locked
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked mypy
+      - run: uv run --locked pytest
+      - run: uv run --locked bandit -c pyproject.toml -r src
+      - name: Audit locked dependencies
+        run: |
+          uv export --locked --no-emit-project -o .venv/audit-requirements.txt
+          uv run --locked pip-audit --strict --require-hashes --disable-pip -r .venv/audit-requirements.txt
+      - run: uv build
+      - name: Smoke-test console entry points
+        run: |
+          uv run --locked pitgw --help
+          uv run --locked pitgw --version
+          uv run --locked pitgw-rpc --help
+          uv run --locked pitgw-rpc --version

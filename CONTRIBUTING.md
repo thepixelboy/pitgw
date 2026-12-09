@@ -1,0 +1,41 @@
+# Contributing to PiTGW
+
+Read [AGENTS.md](AGENTS.md) and the approved specifications linked there.
+Keep changes within the approved milestone and report specification conflicts
+for review. See [the milestone 0 review](docs/milestone-0-review.md) for
+decisions and verification assigned to later milestones.
+
+## Local checks
+
+```sh
+uv sync --locked
+uv run --locked pytest
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked mypy
+uv run --locked bandit -c pyproject.toml -r src
+uv export --locked --no-emit-project -o .venv/audit-requirements.txt
+uv run --locked pip-audit --strict --require-hashes --disable-pip -r .venv/audit-requirements.txt
+uv build
+```
+
+Tests run without bot tokens, provider credentials, or Pi. The dependency
+audit queries the Python Packaging Advisory Database through PyPI. Linux CI
+runs the checks on Python 3.12, 3.13, and 3.14, and is the target for future
+Linux-specific integration and security coverage.
+
+## Dependency changes
+
+Update and review `uv.lock` with dependency changes. Check upstream
+maintenance, Python compatibility, licensing, and vulnerabilities for the
+resolved dependency graph. Run the locked checks after updating.
+
+The sole declared runtime dependency is
+[python-telegram-bot](https://pypi.org/project/python-telegram-bot/), the async
+Telegram Bot API client required by the MVP. It will handle bot credentials at
+runtime. It is LGPL-3.0-only and is installed separately by the package
+manager. PiTGW's wheel contains its own MIT-licensed code. Review LGPL notices,
+replacement rights, and source obligations before distributing any bundle
+that includes the library. See [LGPL-3.0, section 4](https://www.gnu.org/licenses/lgpl-3.0.html#section4).
+
+See [SECURITY.md](SECURITY.md) for private vulnerability reporting.

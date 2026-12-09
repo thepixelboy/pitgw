@@ -1,0 +1,28 @@
+# Python environments, bytecode, and packaging
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test and tool output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local configuration and state
+.env
+.env.*
+!.env.example
+*.local.toml
+*.sqlite3
+*.sqlite3-*
+*.sock
+
+# macOS
+.DS_Store
