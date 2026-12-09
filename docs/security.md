@@ -148,7 +148,7 @@ The recommended deployment uses separate operating system identities for:
 - `pitgw`
 - `pitgw-rpc` and its Pi subprocesses
 
-Usernames, groups, UIDs, and GIDs must be configurable.
+Deployments choose service usernames, groups, UIDs and GIDs through the service manager or launcher. Application peer authorization separately uses the accounts configured in the adapter's [peer allowlist](configuration.md#51-socket-server-settings).
 
 Neither component requires root privileges during normal execution.
 
@@ -241,7 +241,7 @@ Invalid or unsupported command names must be rejected during configuration valid
 
 ### 9.4 Unrestricted mode
 
-`unrestricted` permits the supported Pi RPC command surface without additional functional command restrictions.
+`unrestricted` permits all PiTGW-supported capabilities through their typed handlers. The [RPC policy](rpc-policy.md) defines the same mandatory invariants in every mode.
 
 Enabling this mode must generate a clear startup warning.
 
@@ -256,7 +256,7 @@ Unrestricted mode must not disable:
 - Subprocess safety.
 - Logging protections.
 
-Commands that affect session ownership, routing, or adapter-managed lifecycle state must remain mediated by the adapter.
+Commands that affect session ownership, routing, or adapter-managed lifecycle state must remain mediated by the adapter. Every mode excludes caller-supplied session paths, cross-user access, queued prompts, direct steering and follow-up, shared Pi profile mutation, arbitrary command types and lifecycle bypass. Additional RPC permissions never add Telegram commands.
 
 Unrestricted mode does not imply unrestricted operating system privileges.
 
@@ -276,7 +276,7 @@ Disabling an RPC command that executes shell commands does not prevent Pi from e
 
 Similarly, allowing an RPC command does not grant operating system privileges that the Pi process does not already possess.
 
-PiTGW must not silently alter the administrator's Pi tool configuration.
+PiTGW must not silently alter the administrator's Pi tool configuration. MVP direct bash RPC is deferred. The independent [conversation profile](rpc-policy.md#deterministic-conversation-input) rejects direct native slash invocation and requires a trusted, compatible Pi execution profile. Extension input hooks can still transform accepted text.
 
 Administrators remain responsible for selecting appropriate:
 
@@ -319,7 +319,7 @@ Model-generated content and tool output must never be interpreted as privileged 
 
 Pi must be launched using an administrator-configured executable and argument vector.
 
-Subprocess execution must not use shell interpretation.
+PiTGW must launch its own subprocesses without shell interpretation. Administrator-approved shell capabilities inside Pi remain a separate control.
 
 Untrusted data must not influence:
 
@@ -435,7 +435,6 @@ PiTGW must enforce configurable limits for:
 - RPC event size.
 - Concurrent local connections.
 - Active Pi subprocesses.
-- Active operations per user.
 - Process startup time.
 - RPC response time.
 - Agent execution time.
@@ -443,7 +442,7 @@ PiTGW must enforce configurable limits for:
 - Process shutdown time.
 - Process inactivity.
 
-Buffers, pending requests, and event queues must remain bounded.
+One active operation per user is a mandatory invariant. Buffers, pending requests, and event queues must remain bounded.
 
 Backpressure must be handled explicitly.
 

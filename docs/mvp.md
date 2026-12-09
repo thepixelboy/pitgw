@@ -14,7 +14,7 @@ The implementation must be suitable for public open-source distribution and must
 - Python 3.12 or later.
 - Self-hosted deployments.
 - Telegram Bot API.
-- Pi Agent with native RPC support.
+- Pi Agent 1.8.0 as the initial compatibility target.
 - Systemd recommended but not required.
 
 Development may take place on other operating systems, but Linux is the initial supported production platform.
@@ -69,7 +69,7 @@ Authorized users must be able to send text messages to Pi through Telegram.
 
 Requirements:
 
-- Preserve user message content.
+- Preserve accepted user text without silent rewriting. Apply the [conversation profile](rpc-policy.md#deterministic-conversation-input) and reject direct native extension commands, skill invocations and prompt templates.
 - Support Unicode.
 - Enforce configured message size limits.
 - Reject unsupported message types safely.
@@ -136,7 +136,7 @@ The gateway must support multiple authorized users interacting independently.
 
 Requirements:
 
-- One active agent operation per user.
+- Enforce one active operation per user as an adapter-owned invariant.
 - Configurable global process limits.
 - No automatic prompt queue.
 - Explicit rejection of additional prompts while the user's agent is busy.
@@ -274,7 +274,7 @@ The adapter must communicate with Pi through its native stdin/stdout RPC interfa
 The adapter must:
 
 - Launch Pi using an administrator-controlled argument vector.
-- Avoid shell interpretation.
+- Avoid shell interpretation in PiTGW's own process launches.
 - Process RPC responses and asynchronous events.
 - Consume diagnostic output separately.
 - Correlate requests and responses.
@@ -292,11 +292,11 @@ The default must be `restricted`.
 
 The adapter must enforce the configured policy independently of the gateway.
 
-Session ownership, authentication, structural validation, and resource limits must remain active in every mode.
+Unrestricted permits all typed RPC capabilities implemented and supported by PiTGW. Every mode retains mandatory ownership, lifecycle, authentication, validation and resource protections. Additional permissions do not extend the Telegram command set. See [the RPC policy](rpc-policy.md).
 
 ### RPC-004 — Protocol compatibility
 
-The supported Pi RPC commands and events must be verified before implementation.
+Pi 1.8.0 is the initial design target. Static [upstream research](pi-rpc-research.md) supports protocol design and simulated testing. Verify behavior for the deployed version and profile before enabling each real Pi capability.
 
 The project must document:
 
@@ -452,6 +452,7 @@ The following functionality is outside the MVP:
 - Per-user LLM provider credentials.
 - Automatic installation or modification of Pi extensions.
 - Automatic modification of Pi tool permissions.
+- Direct bash RPC and the native prompt profile.
 
 Excluded functionality must not be implemented speculatively.
 
@@ -631,12 +632,12 @@ Completion of the MVP does not automatically authorize public release.
 
 ## 14. Outstanding decisions and verification
 
-Before implementing the relevant components, resolve:
+Resolve each item before enabling the relevant real capability or
+deployment workflow. Simulated implementation and tests can proceed
+from the approved protocol design.
 
-- Exact supported Pi RPC command and event catalogue.
-- Internal IPC protocol schema and versioning.
-- Session restoration arguments and behavior.
-- Agent completion and cancellation semantics.
+- Runtime conformance of Pi 1.8.0 to the [RPC policy](rpc-policy.md), including the approved conversation profile.
+- Real session restoration, operation completion and cancellation behavior under the [session lifecycle](session-lifecycle.md).
 - Telegram polling acknowledgement and deduplication behavior.
 - Process cleanup and descendant process handling.
 - Final dependency versions and licensing obligations.

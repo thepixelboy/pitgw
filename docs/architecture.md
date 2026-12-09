@@ -53,7 +53,7 @@ The `pitgw` component is responsible for:
 - Telegram user authorization.
 - Private chat validation.
 - Command handling.
-- Message normalization.
+- Message classification and preservation of accepted text.
 - Response formatting and splitting.
 - Typing indicators.
 - Per-user rate limiting.
@@ -188,19 +188,19 @@ The transport must support:
 - Connection lifecycle management.
 - Cancellation.
 
-The internal protocol should preserve Pi's native RPC message structure wherever practical.
+The [internal IPC protocol](protocol.md) defines versioned, typed gateway operations. The adapter builds native Pi requests from validated operations.
 
 Gateway-specific routing and control metadata must remain separate from native Pi RPC payloads.
 
 Routing metadata must never be forwarded to Pi as arbitrary RPC parameters.
 
-The exact internal message schema and protocol versioning strategy must be defined before implementation.
+The gateway's authenticated operating system identity and its asserted Telegram user identity are separate. The adapter owns request and operation correlation.
 
 ## 7. Pi RPC integration
 
 Pi is launched as a subprocess using an administrator-configured executable and argument list.
 
-Subprocess execution must use an argument vector without shell interpretation.
+PiTGW must launch subprocesses directly using structured argument vectors. Administrator-approved Pi tools may retain their configured shell capabilities.
 
 Pi must run in its native RPC mode.
 
@@ -232,9 +232,7 @@ Telegram user B --> PiTGW --> Pi process B --> Session B
 Telegram user C --> PiTGW --> Pi process C --> Session C
 ```
 
-Each active user has a dedicated Pi subprocess.
-
-Processes are started on demand and may be terminated after a configurable period of inactivity.
+Each admitted native operation gets a dedicated Pi subprocess for its user. It starts on demand and is retired through bounded shutdown before the next operation. The [session lifecycle](session-lifecycle.md) governs restoration and reconciliation between children.
 
 Conversation history remains managed by Pi.
 
@@ -254,7 +252,7 @@ The concurrency model must support:
 
 - Multiple authorized users.
 - Independent Pi subprocesses.
-- One active agent operation per user.
+- One active operation per user, enforced by the adapter as a mandatory invariant.
 - Configurable global process limits.
 - Independent cancellation.
 - Asynchronous RPC event processing.
@@ -270,25 +268,11 @@ Process capacity exhaustion must result in an explicit response rather than an u
 
 ## 10. Process lifecycle
 
-A Pi subprocess follows a supervised lifecycle:
-
-```text
-STOPPED
-   |
-STARTING
-   |
-READY <----------+
-   |             |
-RUNNING ---------+
-   |
-CANCELLING
-   |
-READY or FAILED
-```
-
-Any process may transition to FAILED following an unrecoverable error.
-
-Idle processes may transition from READY to STOPPED.
+The [session lifecycle](session-lifecycle.md) defines separate child and
+operation state machines. A Pi child is tied to one admitted native
+operation. The adapter retains the slot through validated terminal evidence,
+bounded shutdown and storage reconciliation. Unconfirmed cleanup blocks
+further admission.
 
 The lifecycle implementation must prevent:
 
@@ -433,13 +417,12 @@ Multi-platform messaging gateways and web dashboards are outside the initial pro
 
 ## 18. Outstanding design verification
 
-Before implementing the RPC integration, verify:
+Phase 1B uses the tagged Pi 1.8.0 [research](pi-rpc-research.md) as its static design basis. Before enabling real Pi capabilities, verify:
 
-- Supported Pi versions.
-- Native RPC command and event schemas.
+- The deployed Pi version, wrapper and conversation profile.
+- Native RPC command and event schemas required by each supported capability.
 - Session creation and restoration behavior.
 - Agent completion and cancellation semantics.
-- Internal protocol envelope and versioning.
 - Process termination behavior.
 - Compatibility of deployment hardening with Pi and its extensions.
 

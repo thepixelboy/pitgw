@@ -136,7 +136,7 @@ The gateway must not store Pi conversation history.
 |---|---|---|
 | `rate_limit_messages` | `10` | Maximum accepted user messages per rate limit window |
 | `rate_limit_window_seconds` | `60` | Rate limit window |
-| `max_message_bytes` | `16384` | Maximum normalized incoming text size in UTF-8 bytes |
+| `max_message_bytes` | `16384` | Maximum original incoming text size in UTF-8 bytes |
 
 Rate limits must be enforced independently for each authorized user.
 
@@ -155,10 +155,13 @@ socket_mode = "0660"
 socket_group = "example-ipc-group"
 allowed_peer_users = ["example-gateway-user"]
 max_connections = 1
+max_inflight_requests = 32
+max_write_buffer_bytes = 262144
+handshake_timeout_seconds = 5
 
 [pi]
 executable = "/path/to/pi"
-args = ["--mode", "rpc"]
+args = []
 working_directory = "/path/to/workspace"
 session_directory = "/path/to/sessions"
 inherit_environment = []
@@ -167,6 +170,9 @@ inherit_environment = []
 mode = "restricted"
 additional_commands = []
 
+[security.prompt]
+profile = "conversation"
+
 [storage]
 database_path = "/path/to/rpc.sqlite3"
 
@@ -174,6 +180,9 @@ database_path = "/path/to/rpc.sqlite3"
 max_active_processes = 3
 max_request_bytes = 65536
 max_event_bytes = 8388608
+max_operation_output_bytes = 16777216
+max_response_text_bytes = 32768
+max_ipc_frame_bytes = 65536
 startup_timeout_seconds = 30
 response_timeout_seconds = 10
 execution_timeout_seconds = 300
@@ -197,11 +206,19 @@ The Pi executable may be a native executable or an administrator-controlled wrap
 | `socket_mode` | `"0660"` | Socket filesystem permissions |
 | `socket_group` | Unset | Optional socket group |
 | `allowed_peer_users` | `[]` | Authorized operating system usernames |
-| `max_connections` | `1` | Maximum concurrent authenticated gateway connections |
+| `max_connections` | `1` | Maximum concurrent authenticated gateway connections, including handshakes |
+| `max_inflight_requests` | `32` | Maximum outstanding requests per negotiated connection |
+| `max_write_buffer_bytes` | `262144` | Maximum serialized output queued per connection, including LF |
+| `handshake_timeout_seconds` | `5` | Maximum time to complete IPC negotiation |
 
-Authorized operating system usernames must be resolved to numeric UIDs during configuration validation.
-
-Unknown identities must prevent startup.
+`allowed_peer_users` accepts exact operating system account names only.
+Resolve each via the Linux account database during validation and retain its
+numeric UID for `SO_PEERCRED` checks until restart. Empty names, whitespace,
+NUL, all-digit values, unknown accounts and duplicate resolved UIDs are invalid.
+Direct numeric UID and group-based authorization are outside the MVP.
+`socket_group` controls the filesystem permission gate only. Service
+User/Group and process UID/GID selection belong to the launcher or service
+manager and are independent of this application allowlist.
 
 An empty peer allowlist must not authorize any connection.
 
@@ -216,26 +233,56 @@ The configured service identity must have sufficient permissions to establish th
 | Setting | Default | Description |
 |---|---|---|
 | `executable` | Required | Absolute executable or wrapper path |
-| `args` | `["--mode", "rpc"]` | Administrator-controlled argument vector |
+| `args` | `[]` | Administrator-controlled extra arguments for the qualified Pi profile |
 | `working_directory` | Required | Pi working directory |
 | `session_directory` | Required | Adapter-managed session storage location |
 | `inherit_environment` | `[]` | Additional environment variable names permitted for inheritance |
 
-Executable arguments must remain a structured list.
+PiTGW launches the absolute executable with a structured argument vector
+and its configured absolute working directory. The adapter supplies
+`--mode rpc`, `--session-dir` and any exact `--session` restore path.
+Reserve mode, session and selection flags (`--mode`, `--session`,
+`--session-id`, `--session-dir`, `--no-session`, `--continue`/`-c`,
+`--resume`/`-r`, `--fork`, `--name`/`-n`) and reject their use in
+`pi.args`. Also reject control flags that bypass RPC (including
+`--print`/`-p`, `--help`/`-h`, `--version`/`-v`, `--export` and
+`--list-models`), credential flags such as `--api-key`, positional and
+`@file` arguments, and the `--` separator.
 
-Shell command strings must not be accepted as executable arguments.
+Validate extra arguments against a closed Pi 1.8.0 grammar. The MVP
+accepts canonical long options with separate values only. Single-value
+options are `--agent-dir`, `--tools`, `--exclude-tools` and
+`--system-prompt`.
+Repeatable options with values are `--extension`, `--skill`,
+`--prompt-template` and `--append-system-prompt`. Switches are
+`--no-extensions`, `--no-skills`, `--no-prompt-templates`,
+`--no-context-files`, `--no-tools`, `--no-builtin-tools`, `--no-mcp`,
+`--offline`, `--approve` and `--no-approve`. Reject unknown options,
+duplicate nonrepeatable options, missing values and conflicts. The
+`--approve` and `--no-approve` switches conflict. `--no-tools` conflicts
+with `--tools`, `--exclude-tools` and `--no-builtin-tools`. Accept the
+resource-disable switches with explicit resource paths where Pi 1.8.0
+allows that combination. Values must be nonempty and must not start
+with `-` or `@`. Require an absolute `--agent-dir` if supplied. Tool
+and resource switches are administrator choices and PiTGW adds none
+automatically. Configure provider/model selection and extension-specific
+settings in the trusted Pi profile outside PiTGW.
 
-The adapter must ensure that Pi operates in RPC mode.
+Build the child environment from an empty map. Copy only present variables
+whose names appear in `inherit_environment`, with ASCII names matching
+`[A-Za-z_][A-Za-z0-9_]*` and no duplicates. Do not copy
+`PI_CODING_AGENT_SESSION_DIR`, `PITGW_TELEGRAM_TOKEN` or gateway-owned
+credentials, even when requested. An administrator may explicitly allow
+adapter-side `CREDENTIALS_DIRECTORY` for a trusted wrapper and allow
+runtime requirements such as `PATH`, `HOME`, locale and temp settings.
+Any required missing input is a deployment error. Keep provider- and
+tool-specific credential resolution in the Pi profile or administrator
+wrapper, with no credential values in PiTGW configuration or argv.
 
-Session-related arguments must remain under adapter control.
-
-The exact mechanism for enforcing RPC mode and supplying session paths must be verified against supported Pi versions.
-
-Environment inheritance must use an explicit allowlist, supplemented by documented runtime requirements.
-
-The adapter must support administrator-controlled wrappers and systemd credential delivery.
-
-The configuration must not contain LLM or MCP credential values.
+The wrapper must preserve effective RPC arguments and the approved
+working directory, pipes and lifecycle behavior. Static validation and
+`--check-config` never execute the wrapper or Pi. Validate the installed
+version and its profile separately before enabling real traffic.
 
 ### 5.3 RPC security policy
 
@@ -262,7 +309,7 @@ Custom mode:
 ```toml
 [security.rpc]
 mode = "custom"
-additional_commands = ["bash"]
+additional_commands = ["get_available_thinking_levels"]
 ```
 
 Unrestricted mode:
@@ -272,9 +319,9 @@ Unrestricted mode:
 mode = "unrestricted"
 ```
 
-The `bash` command is illustrative and must be verified against the supported Pi RPC command catalogue.
+The read-only example enables the typed IPC `thinking_levels` capability after runtime verification. It adds no Telegram command. The [RPC policy](rpc-policy.md) lists implemented capabilities and mandatory exclusions. Direct bash is deferred beyond the MVP.
 
-Additional commands are only meaningful in custom mode.
+A nonempty `additional_commands` list is valid only in custom mode. Entries must be unique native names classified as supported opt-ins for this PiTGW protocol version.
 
 Unsupported commands and contradictory policy settings must prevent startup.
 
@@ -283,6 +330,11 @@ All modes retain mandatory authentication, structural validation, session owners
 Unrestricted mode must produce a startup warning.
 
 RPC policy does not modify Pi's configured tools.
+
+The separate `security.prompt.profile` setting defaults to
+`"conversation"`. It is the only supported value. It requires a trusted
+compatible Pi execution profile and enforces the
+[conversation input rules](rpc-policy.md#deterministic-conversation-input).
 
 ### 5.4 Adapter storage
 
@@ -300,7 +352,10 @@ The gateway must not require direct access to this database.
 |---|---|---|
 | `max_active_processes` | `3` | Maximum simultaneous Pi subprocesses |
 | `max_request_bytes` | `65536` | Maximum incoming JSONL request size |
-| `max_event_bytes` | `8388608` | Maximum individual Pi RPC event size |
+| `max_event_bytes` | `8388608` | Maximum individual native Pi stdout record size |
+| `max_operation_output_bytes` | `16777216` | Maximum aggregate native stdout bytes for one operation |
+| `max_response_text_bytes` | `32768` | Maximum UTF-8 bytes of completed answer text |
+| `max_ipc_frame_bytes` | `65536` | Maximum negotiated IPC frame bytes before LF |
 | `startup_timeout_seconds` | `30` | Pi startup timeout |
 | `response_timeout_seconds` | `10` | RPC command response timeout |
 | `execution_timeout_seconds` | `300` | Maximum agent operation duration |
@@ -310,7 +365,12 @@ The gateway must not require direct access to this database.
 
 These limits are initial engineering defaults and must be validated through integration and resource consumption tests.
 
-Timeouts and resource limits must use finite, positive values.
+Timeouts must be finite and positive. Counts and byte limits are positive
+integers. Require `max_event_bytes <= max_operation_output_bytes`,
+`max_ipc_frame_bytes >= 4096`, and `max_write_buffer_bytes` large enough
+for one maximum IPC frame plus LF. The adapter must independently check
+each serialized frame and its output budgets. See [IPC v1](protocol.md)
+for byte accounting and backpressure.
 
 The MVP must enforce one active agent operation per user.
 
@@ -391,17 +451,24 @@ pitgw \
 | `--socket-group GROUP` | `server.socket_group` |
 | `--allow-peer-user USER` | `server.allowed_peer_users` |
 | `--max-connections COUNT` | `server.max_connections` |
+| `--max-inflight-requests COUNT` | `server.max_inflight_requests` |
+| `--max-write-buffer-bytes BYTES` | `server.max_write_buffer_bytes` |
+| `--handshake-timeout SECONDS` | `server.handshake_timeout_seconds` |
 | `--pi-executable PATH` | `pi.executable` |
 | `--pi-arg ARG` | `pi.args` |
 | `--working-directory PATH` | `pi.working_directory` |
 | `--session-directory PATH` | `pi.session_directory` |
 | `--inherit-env NAME` | `pi.inherit_environment` |
 | `--rpc-mode MODE` | `security.rpc.mode` |
+| `--prompt-profile PROFILE` | `security.prompt.profile` |
 | `--allow-rpc-command COMMAND` | `security.rpc.additional_commands` |
 | `--database PATH` | `storage.database_path` |
 | `--max-active-processes COUNT` | `limits.max_active_processes` |
 | `--max-request-bytes BYTES` | `limits.max_request_bytes` |
 | `--max-event-bytes BYTES` | `limits.max_event_bytes` |
+| `--max-operation-output-bytes BYTES` | `limits.max_operation_output_bytes` |
+| `--max-response-text-bytes BYTES` | `limits.max_response_text_bytes` |
+| `--max-ipc-frame-bytes BYTES` | `limits.max_ipc_frame_bytes` |
 | `--startup-timeout SECONDS` | `limits.startup_timeout_seconds` |
 | `--response-timeout SECONDS` | `limits.response_timeout_seconds` |
 | `--execution-timeout SECONDS` | `limits.execution_timeout_seconds` |
@@ -419,7 +486,7 @@ pitgw-rpc --rpc-mode restricted
 pitgw-rpc \
   --config /path/to/rpc.toml \
   --rpc-mode custom \
-  --allow-rpc-command bash
+  --allow-rpc-command get_available_thinking_levels
 ```
 
 ```bash
@@ -441,15 +508,25 @@ pitgw \
 
 The resulting CLI list replaces the corresponding TOML list.
 
-The CLI must provide an explicit mechanism to clear configurable lists.
+Use the corresponding no-value clear option to replace a TOML list
+with an empty list. Clear and append flags for the same list are mutually
+exclusive, independent of order. An absent append and clear flag leaves
+the TOML value or application default in effect.
+
+| List | Append option | Clear option |
+|---|---|---|
+| `telegram.allowed_user_ids` | `--allow-user` | `--clear-allowed-users` |
+| `server.allowed_peer_users` | `--allow-peer-user` | `--clear-allowed-peer-users` |
+| `pi.args` | `--pi-arg` | `--clear-pi-args` |
+| `pi.inherit_environment` | `--inherit-env` | `--clear-inherit-environment` |
+| `security.rpc.additional_commands` | `--allow-rpc-command` | `--clear-additional-commands` |
 
 Pi arguments beginning with hyphens must be supported using unambiguous syntax:
 
 ```bash
 pitgw-rpc \
   --config /path/to/rpc.toml \
-  --pi-arg=--mode \
-  --pi-arg=rpc
+  --pi-arg=--offline
 ```
 
 The final Pi argument vector must be validated before process creation.
@@ -533,7 +610,7 @@ pitgw-rpc --config /path/to/rpc.toml --show-config
 Effective configuration output must:
 
 - Reflect resolved defaults and overrides.
-- Display the effective RPC security mode.
+- Display the effective RPC security mode and prompt profile for the adapter.
 - Exclude credential values.
 - Redact potentially sensitive executable arguments and environment information.
 - Avoid exposing raw secret-bearing configuration.
@@ -595,14 +672,14 @@ Configuration tests must verify:
 
 ## 13. Outstanding verification
 
-The following details must be validated before the configuration interface is finalized:
+The following details require verification before real Pi traffic or deployment:
 
-- Supported Pi RPC command catalogue.
+- Runtime compatibility of the supported Pi 1.8.0 capabilities and prompt profile.
 - Pi session directory and restoration arguments.
 - Required environment variables for supported Pi execution environments.
 - Systemd credential inheritance by Pi wrappers.
 - Socket ownership and permission behavior.
 - Suitable resource limits under realistic workloads.
-- Final CLI argument naming and list-clearing syntax.
+- Argument and list-clearing conformance using deterministic configuration tests.
 
 Any changes to this specification must be documented and reviewed before implementation.

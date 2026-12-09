@@ -1,17 +1,25 @@
 # Milestone 0 specification review follow-up
 
-The approved specifications stay in place until the relevant milestone
-reviews. The MIT notice and GitHub Private Vulnerability Reporting method were
-approved for the scaffold. Enable private reporting when the public repository
-is created.
+The MIT notice and GitHub Private Vulnerability Reporting method were
+approved in Milestone 0. Enable private reporting when the public
+repository is created.
 
-| Milestone | Decision or verification required |
-| --- | --- |
-| 1 · Protocol and configuration | Pin supported Pi versions and verify the RPC command and event catalogue, request correlation, readiness, completion, cancellation, and session restoration. Define the versioned IPC envelope before implementation. |
-| 1 · Protocol and configuration | Apply mandatory session ownership and lifecycle protections in every RPC mode. Define how commands that select sessions, queue work, or run shell commands are mediated. Clarify the scope of the shell-free subprocess requirement for PiTGW launches and how it relates to Pi capabilities. |
-| 1 · Protocol and configuration | Specify one active operation per user as a mandatory invariant. Distinguish application peer identity configuration, including name-to-UID resolution and any numeric UID support, from deployment service identities and groups. |
-| 1 · Protocol and configuration | Review extension commands, skill invocations, and template interpretation before implementing RPC prompt handling. Define supported text behavior and test it against the pinned Pi versions. |
-| 2 · RPC adapter | Verify child and descendant cleanup on Linux under systemd and direct execution, including adapter failure and escalation after a timeout. Test socket ownership, permissions, and peer credentials under separate service identities. |
-| 3 · Telegram gateway | Verify polling acknowledgement and persistent deduplication semantics before gateway implementation. Test crash windows around durable recording, polling offset advancement, and dispatch, including update-ID behavior after inactivity. |
-| 4–5 · Hardening and deployment validation | Verify wrapper and systemd credential delivery, measure the proposed resource limits, and validate hardening with the supported deployment. Keep credentialed end-to-end testing outside public CI. |
-| 6 · Release preparation | Review redistribution obligations, including LGPL requirements for any bundle containing the Telegram library, and generate the release SBOM. |
+## Resolved in Phase 1B
+
+| Topic | Decision |
+|---|---|
+| Compatibility target and IPC | Pi 1.8.0 static research supports design. The [versioned gateway protocol](protocol.md) uses typed operations and keeps native metadata separate. |
+| RPC policies and shell scope | [Every mode enforces mandatory invariants](rpc-policy.md). Unrestricted covers supported PiTGW capabilities. PiTGW launches children directly. Direct bash RPC is deferred beyond MVP. |
+| Prompt interpretation | Only the [conversation profile](rpc-policy.md#deterministic-conversation-input) is supported. It preserves accepted text and requires a trusted compatible extension and tool profile. |
+| Concurrency and ownership | One slot per user is mandatory. The [session lifecycle](session-lifecycle.md) defines bounded cancellation, generation tracking, exact restoration and crash reconciliation. |
+| Peer and CLI configuration | [Peer authorization](configuration.md#51-socket-server-settings) resolves configured account names to Linux UIDs separately from deployment identity. [CLI clear options](configuration.md#72-rpc-adapter-arguments) replace lists explicitly. |
+
+## Outstanding verification
+
+| Milestone | Required evidence |
+|---|---|
+| 1C · Protocol and configuration implementation | Test wire schemas, examples, limits, command permissions, input classification and configuration precedence using deterministic fixtures and a simulated Pi process. |
+| 2 · RPC adapter | Before enabling each real Pi 1.8.0 capability, verify framing, request correlation, readiness, lifecycle, extension continuation, cancellation, owned restoration, transcript persistence and vetoes. Verify socket ownership, peer credentials and independent child/descendant cleanup on Linux under systemd and direct execution. |
+| 3 · Telegram gateway | Verify polling acknowledgement and persistent deduplication before gateway implementation. Test crash windows around durable recording, polling offset advancement and dispatch, including update-ID behavior after inactivity. |
+| 4–5 · Hardening and deployment validation | Verify wrapper and systemd credential delivery, measure the proposed limits and test the full supported profile. Keep credentialed end-to-end testing outside public CI. |
+| 6 · Release preparation | Review redistribution obligations, including LGPL requirements for a bundle containing the Telegram library, and generate the release SBOM. |

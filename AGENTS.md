@@ -77,7 +77,7 @@ Do not assume how Pi was installed or configured.
 - Keep Telegram credentials separate from Pi credentials.
 - Never pass secrets through command-line arguments.
 - Never expose secrets in logs, exceptions, diagnostics, or configuration output.
-- Never execute subprocesses through a shell.
+- Launch PiTGW subprocesses directly with structured argument vectors. Administrator-approved shell capabilities inside Pi are independent of this launch rule.
 - Never construct executable arguments from untrusted input.
 - Validate all messages crossing trust boundaries.
 - Enforce configurable resource and execution limits.
@@ -91,11 +91,11 @@ Support three administrator-controlled modes:
 
 - `restricted`: allow only explicitly approved core RPC commands.
 - `custom`: allow core commands and explicitly configured additional commands.
-- `unrestricted`: allow supported Pi RPC commands without additional functional restrictions.
+- `unrestricted`: allow all RPC capabilities implemented and supported by PiTGW, subject to mandatory security and lifecycle invariants.
 
 The default mode must be `restricted`.
 
-Authentication, structural validation, resource limits, and credential protection must remain active in every mode.
+Authentication, structural validation, resource limits, and credential protection must remain active in every mode. Enforce the mandatory ownership and lifecycle rules in [the RPC policy](docs/rpc-policy.md).
 
 RPC policy and Pi tool permissions are independent security controls.
 
@@ -106,7 +106,7 @@ Do not silently modify the administrator's Pi tool configuration.
 - Maintain independent conversational sessions for each authorized Telegram user.
 - Never implement shared conversational sessions.
 - Prevent cross-user session selection, cancellation, and response routing.
-- Allow only one active operation per user.
+- Enforce one active operation per user as a mandatory invariant. The adapter owns operation state.
 - Do not queue additional prompts in the MVP.
 - Persist session associations across application restarts.
 - Do not duplicate Pi's conversation history.
