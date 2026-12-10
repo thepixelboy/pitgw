@@ -46,6 +46,7 @@ required-version = ">=0.13.5,<0.14"
 [tool.uv.build-backend]
 source-include = [
     "docs/*.md",
+    "packaging/deploy/*.sh",
     "packaging/systemd/pitgw.service",
     "packaging/systemd/pitgw-rpc.service",
     "packaging/systemd/adapter.example.toml",

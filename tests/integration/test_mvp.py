@@ -1,11 +1,12 @@
 """The production handlers with a synthetic bot and a real local Pi fixture process."""
 
 import asyncio
+import fcntl
 import os
 import shlex
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -16,7 +17,7 @@ from telegram import Bot, Update
 from telegram.ext import ContextTypes
 
 from pitgw import cli, native
-from pitgw.adapter import Adapter
+from pitgw.adapter import Active, Adapter
 from pitgw.config import ConfigError
 from pitgw.config.models import (
     AdapterConfig,
@@ -31,7 +32,8 @@ from pitgw.ipc.client import ConnectionFailure
 from pitgw.ipc.server import AdapterServer
 from pitgw.policy import Method
 from pitgw.protocol.framing import decode_frame, encode_frame
-from pitgw.protocol.schema import Admission, CancelParams, StatusResult
+from pitgw.protocol.schema import Admission, CancelParams, Event, StatusResult
+from pitgw.sessions.registry import Session
 from tests.integration.test_ipc_transport import accepted, connect_client
 from tests.integration.test_ipc_transport import config as config
 
@@ -524,3 +526,75 @@ async def test_admission_stays_closed_without_clean_unit(
         await cli._serve_adapter(config)
     adapter.assert_not_called()
     assert not Path(config.server.socket_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_lock_fences_database_mutations_and_survives_disconnect(
+    config: AdapterConfig,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = workspace / "sessions"
+    sessions.mkdir(mode=0o700)
+    config = replace(
+        config,
+        pi=replace(
+            config.pi,
+            working_directory=str(workspace),
+            session_directory=str(sessions),
+        ),
+    )
+    path = workspace / "maintenance"
+    path.touch()
+    started, release = asyncio.Event(), asyncio.Event()
+    with path.open("rb") as service, path.open("rb") as maintenance:
+        adapter = Adapter(config, service.fileno())
+        execute = adapter.execute
+
+        async def hold(
+            operation: Active,
+            session: Session | None,
+            text: str | None,
+            emit: Callable[[Event], None],
+        ) -> None:
+            started.set()
+            await release.wait()
+            await execute(operation, session, text, emit)
+
+        monkeypatch.setattr(adapter, "execute", hold)
+        async with AdapterServer(config, adapter.handle, peer_reader=accepted):
+            try:
+                fcntl.flock(maintenance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                async with await connect_client(config) as client:
+                    assert (await client.request(10, Method.STATUS, {}))["ok"]
+                    for reply in (
+                        await client.request(
+                            10, Method.NEW_SESSION, {"expected_generation": None}
+                        ),
+                        await client.request(
+                            10,
+                            Method.PROMPT,
+                            {"expected_generation": None, "text": "test"},
+                        ),
+                    ):
+                        assert (
+                            not reply["ok"] and reply["error"]["code"] == "unavailable"
+                        )
+                    assert adapter.active is None
+                    assert adapter.sessions.get(10) is None
+                    fcntl.flock(maintenance, fcntl.LOCK_UN)
+                    accepted_reply = await client.request(
+                        10, Method.NEW_SESSION, {"expected_generation": None}
+                    )
+                    assert accepted_reply["ok"]
+                    await asyncio.wait_for(started.wait(), 2)
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(maintenance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert adapter.task is not None
+                release.set()
+                await asyncio.wait_for(adapter.task, 2)
+                fcntl.flock(maintenance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert adapter.sessions.get(10) is not None
+            finally:
+                release.set()
+                await adapter.close()

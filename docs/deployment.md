@@ -95,3 +95,91 @@ If the upgrade fails, stop both services, move the new environment aside,
 and move `$rollback` back to `/opt/pitgw` before restarting the adapter and
 gateway in that order. Keep the live databases and transcripts in place
 during rollback. The feature and its rollback use the same schema.
+
+## Install, update and roll back with the deployment scripts
+
+Build a bundle from an approved commit with
+`packaging/build-bundle.sh COMMIT`. It includes the three entry points,
+their shared helper, the wheel and source distribution, the commit ID and
+hash-pinned runtime requirements. Copy the full bundle to a root-owned
+directory on the target. Copy as root without preserving source ownership.
+Bundle files and subdirectories must be owned by root and writable only by
+root. Obtain the bundle and its checksum manifest through a trusted channel,
+then run `sha256sum -c SHA256SUMS` before invoking the scripts. The manifest
+checks integrity, and the trusted channel establishes provenance.
+
+On initial installation, run as root inside the Debian LXC. Install Python
+3.12–3.14 with venv support and install Pi 1.8.0 first. Package staging
+requires public PyPI access. The executable or exec-style wrapper belongs
+outside home directories because the units set `ProtectHome=yes`.
+
+```sh
+bash ./install.sh "$PWD" /absolute/path/to/pi-wrapper
+```
+
+The installer creates the service accounts, groups, private directories,
+virtual environment, configuration templates and systemd units. It refuses
+an existing installation or conflicting accounts. It leaves the services
+stopped and disabled so the administrator can finish the configuration.
+If provisioning fails after creating accounts or directories, inspect those
+paths before retrying. The installer leaves them in place for inspection.
+Set the authorized numeric IDs in `/etc/pitgw/gateway.toml`, create the
+root-owned private Telegram credential file
+`/etc/pitgw/credentials/telegram-token` with mode 0600, and provision Pi's
+provider credentials separately under the adapter account. Use a protected
+editor to create the credential file and keep its value out of commands.
+Then start the adapter, wait for its socket, and start the gateway. Enable
+the services at boot if desired.
+
+For the first upgrade of an older manual deployment, stop both services
+cleanly during an idle maintenance window and supply the full installed
+commit ID. The script refuses live adoption because older adapters have no
+admission lock. This adopts the existing environment without reinstalling
+service accounts or regenerating configuration.
+
+```sh
+bash ./update.sh "$PWD" --adopt-stopped FULL_PREVIOUS_COMMIT_ID
+```
+
+For subsequent upgrades, run the new bundle's update script. It stages
+dependencies and validates a candidate environment before downtime. It
+then acquires the exclusive maintenance lock. A prompt or session reset
+holds a shared lock through completion and cleanup. An active operation
+makes the update exit without stopping either service. While maintenance
+holds the lock, new mutations are rejected. The adapter can still serve
+status and negotiate IPC, and the script verifies the running adapter opened
+the same lock file. This check needs the adapter identity to be able to
+inspect its service process's descriptors through `/proc`. If local security
+policy blocks that check, keep the policy enabled and stop both services
+cleanly during an idle maintenance window before invoking the update.
+Finish reading any reply already being delivered before updating.
+
+```sh
+bash ./update.sh "$PWD"
+bash ./rollback.sh
+```
+
+Rollback selects the previous environment after checking IPC and database
+schema compatibility. The scripts keep a single previous environment and
+record full commit IDs. An occupied `/opt/pitgw.previous` must have a
+PiTGW-managed marker matching its installed commit. The scripts refuse an
+unmarked or mismatched directory before staging or stopping services. Keep
+manual backups at a separate path. Updates and rollbacks retain the existing
+service enablement, TOML files, credentials, databases, transcripts and Pi
+wrapper. After a swap,
+they authenticate the adapter over the actual socket before starting the
+gateway. The gateway check observes systemd liveness and restart count
+during startup. Verify Telegram delivery from an authorized private chat.
+A failed update restores the previous environment and attempts to restart
+it. If automatic recovery cannot finish, the script prints the directory
+containing the recovery files. Keep those files for inspection.
+
+The scripts automate the documented system unit and installation paths,
+including the root-owned `/opt/pitgw` virtual environment and the two
+`/etc/pitgw` TOML files. Existing service usernames, Pi settings and
+storage paths come from the deployed units and configuration. Custom unit
+command lines require the manual procedure above. Use automation exclusively
+for concurrent lifecycle changes during the maintenance window. An abrupt
+host loss or SIGKILL during a swap can require manual recovery from
+`/opt/.pitgw-deploy.*` or `/opt/pitgw.previous`. A rollback to a legacy
+environment requires another stopped upgrade.

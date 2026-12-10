@@ -32,7 +32,9 @@ using native JSON Lines RPC on stdin and stdout. Pi writes the transcript.
 SQLite stores only the owned transcript locator, its identities, the
 generation and an interruption marker. The gateway separately records
 recent Telegram update IDs before submitting operations or rejecting
-them for a busy adapter or rate limit.
+them for a busy adapter or rate limit. Managed deployments use a shared
+admission lock for prompts and session resets. Deployment scripts acquire
+it exclusively to quiesce admission before stopping the services.
 
 On normal completion the adapter verifies native settlement and the end of
 the RPC stream, reaps the process, checks its process group, and verifies the

@@ -1,6 +1,7 @@
 """Global single-operation adapter behind the authenticated transport."""
 
 import asyncio
+import fcntl
 from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
@@ -29,8 +30,11 @@ class Active:
 
 
 class Adapter:
-    def __init__(self, config: AdapterConfig) -> None:
+    def __init__(
+        self, config: AdapterConfig, maintenance_fd: int | None = None
+    ) -> None:
         self.config = config
+        self.maintenance_fd = maintenance_fd
         self.sessions = Sessions(
             config.storage.database_path,
             config.pi.session_directory,
@@ -114,6 +118,14 @@ class Adapter:
         }
         text = request["params"]["text"] if request["method"] == "prompt" else None
         operation = Active(user, origin, asyncio.Event(), text is not None)
+        if self.maintenance_fd is not None:
+            try:
+                fcntl.flock(self.maintenance_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"code": "unavailable"}
+            except OSError:
+                self.fatal.set()
+                return {"code": "unavailable"}
         self.active = operation
         self.task = asyncio.create_task(self.execute(operation, session, text, emit))
         return admission
@@ -185,6 +197,11 @@ class Adapter:
             if result.text is not None:
                 data["text"] = result.text
             self.active = None
+            if self.maintenance_fd is not None and not self.fatal.is_set():
+                try:
+                    fcntl.flock(self.maintenance_fd, fcntl.LOCK_UN)
+                except OSError:
+                    self.fatal.set()
             emit(
                 {
                     "type": "event",

@@ -4,8 +4,11 @@ import asyncio
 import json
 import os
 import signal
+import stat
 import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from typing import NoReturn
@@ -19,6 +22,7 @@ from pitgw.ipc.peer import PeerError
 from pitgw.ipc.server import AdapterServer, ShutdownError
 from pitgw.ipc.socket_path import SocketPathError
 from pitgw.policy import Mode
+from pitgw.sessions.files import absolute_path, directory
 from pitgw.sessions.models import RegistryError
 from pitgw.sessions.registry import exclusive_registry
 
@@ -233,6 +237,37 @@ def _verify_adapter_unit(membership: Path, hierarchy: Path) -> None:
         )
 
 
+@contextmanager
+def _maintenance_lock(raw: str | None) -> Iterator[int | None]:
+    if raw is None:
+        yield None
+        return
+    path = absolute_path(raw)
+    with directory(path.parent) as parent:
+        if os.fstat(parent).st_uid != 0:
+            raise ConfigError("maintenance lock directory must be owned by root")
+        try:
+            fd = os.open(
+                path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent
+            )
+        except OSError:
+            raise ConfigError("maintenance lock cannot be opened") from None
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o640
+            ):
+                raise ConfigError(
+                    "maintenance lock must be a protected root-owned file"
+                )
+            yield fd
+        finally:
+            os.close(fd)
+
+
 async def _serve_adapter(config: AdapterConfig) -> None:
     _verify_adapter_unit(Path("/proc/self/cgroup"), Path("/sys/fs/cgroup"))
     loop = asyncio.get_running_loop()
@@ -250,8 +285,11 @@ async def _serve_adapter(config: AdapterConfig) -> None:
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, request_shutdown)
     try:
-        with exclusive_registry(config.storage.database_path):
-            adapter = Adapter(config)
+        with (
+            exclusive_registry(config.storage.database_path),
+            _maintenance_lock(os.environ.get("PITGW_MAINTENANCE_LOCK")) as maintenance,
+        ):
+            adapter = Adapter(config, maintenance)
             try:
                 async with AdapterServer(config, adapter.handle) as server:
                     listener = asyncio.create_task(server.serve())
