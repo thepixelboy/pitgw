@@ -107,21 +107,19 @@ class Gateway:
         if content in (GatewayCommand.HELP, GatewayCommand.START):
             await message.reply_text(_HELP)
             return
-        if not isinstance(content, GatewayCommand) or content is GatewayCommand.NEW:
-            if self.over_limit(user.id):
-                await message.reply_text("Rate limit reached. Try again later.")
-                return
-        if (
-            not isinstance(content, GatewayCommand) or content is GatewayCommand.NEW
-        ) and self.deliveries:
-            await message.reply_text(
-                "Pi or reply delivery is busy. Nothing was queued."
-            )
-            return
         client: UnixClient | None = None
         try:
             if not await asyncio.to_thread(self.fresh_update, update.update_id):
                 return
+            if not isinstance(content, GatewayCommand) or content is GatewayCommand.NEW:
+                if self.over_limit(user.id):
+                    await message.reply_text("Rate limit reached. Try again later.")
+                    return
+                if self.deliveries:
+                    await message.reply_text(
+                        "Pi or reply delivery is busy. Nothing was queued."
+                    )
+                    return
             client = await self.get_client()
             status_response = await client.request(user.id, Method.STATUS, {})
             if not status_response["ok"]:

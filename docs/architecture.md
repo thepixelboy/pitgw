@@ -12,15 +12,17 @@ rejected immediately. Each accepted prompt starts a fresh Pi 1.8.0 process
 using native JSON Lines RPC on stdin and stdout. Pi writes the transcript.
 SQLite stores only the owned transcript locator, its identities, the
 generation and an interruption marker. The gateway separately records
-recent Telegram update IDs before submitting operations.
+recent Telegram update IDs before submitting operations or rejecting
+them for a busy adapter or rate limit.
 
 On normal completion the adapter verifies native settlement and the end of
 the RPC stream, reaps the process, checks its process group, and verifies the
-transcript before returning text. Cancellation requests abort and then close
-stdin. A bounded signal escalation targets the process group. If cleanup
+transcript before returning text. Cancellation waits for abort evidence
+before closing stdin, subject to the cancellation deadline. A bounded signal escalation targets the process group. If cleanup
 cannot be established, the adapter stops admitting work and exits so systemd
 can clean the service control group. Systemd owns the unit-wide resource
-bounds and the stop and restart boundary.
+bounds and the stop and restart boundary. Before serving IPC, each
+adapter instance verifies it is the only process in its service cgroup.
 
 Process groups cover the trusted workload's ordinary children. Administrator-
 approved Pi tools and extensions must not detach background work. This

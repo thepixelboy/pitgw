@@ -17,15 +17,24 @@ Configure writable Pi state only under directories owned by the adapter.
 Never share a service identity or database between services.
 
 Run under systemd with `KillMode=control-group`, final SIGKILL enabled and
-finite stop deadlines. Keep a private state directory and let systemd
-provision and remove the runtime socket directory. Use conservative unit
+finite stop deadlines. Keep `Delegate=no`. The adapter requires a
+readable unified cgroup v2 view at `/sys/fs/cgroup` that matches
+`/proc/self/cgroup` inside the container. Before opening the registry or
+socket, it verifies that its dedicated service cgroup contains only
+itself and has no subgroups. Keep unrelated processes and background
+startup commands out of that unit. Keep a private state directory and
+let systemd provision and remove the runtime socket directory. Use conservative unit
 memory and task limits. No cgroup delegation, additional capabilities,
 seccomp policy, or special AppArmor profile is required by PiTGW.
 
 Unprivileged Proxmox LXC is a deployment target conditional on systemd
 working with its normal container restrictions. Before use, qualify
 ownership and peer UIDs, credential access, Pi startup/restoration,
-cancellation, and unit-wide cleanup after a crash or stubborn child. Verify that a service
-restart cannot admit work while a previous workload remains unresolved.
+cancellation, and unit-wide cleanup after a crash or stubborn child.
+Use `systemctl show -p ControlGroup pitgw-rpc.service` to identify the
+unit and inspect its membership during validation. Verify that a
+restart cannot accept IPC while a previous workload remains. If the
+adapter reports unverified membership or remaining processes, stop the
+unit and inspect its cgroup before starting it again.
 Run the same checks on Debian. Keep host security profiles enabled.
 macOS fixture tests do not qualify either deployment.

@@ -236,9 +236,7 @@ async def run(
         await asyncio.gather(dialog, return_exceptions=True)
         try:
             async with asyncio.timeout(limits.cancel_timeout_seconds):
-                if not exchange.stdin.is_closing():
-                    await exchange.send("abort")
-                    exchange.stdin.close()
+                await exchange.send("abort")
                 aborted = acknowledged = False
                 while (record := await exchange.read()) is not None:
                     if record.get("type") == "agent_settled":
@@ -250,9 +248,12 @@ async def run(
                             record.get("success") is True
                             and record.get("command") == "abort"
                         )
+                    if acknowledged and (aborted or not dispatched):
+                        # Pi stops forwarding lifecycle events on stdin EOF.
+                        exchange.stdin.close()
                 if await process.wait() != 0:
                     raise NativeError
-                if not dispatched or (aborted and acknowledged):
+                if acknowledged and (aborted or not dispatched):
                     return Run(
                         "cancelled", "cancel_requested", initial if dispatched else None
                     )

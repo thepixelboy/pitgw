@@ -15,7 +15,9 @@ import pytest
 from telegram import Bot, Update
 from telegram.ext import ContextTypes
 
+from pitgw import cli, native
 from pitgw.adapter import Adapter
+from pitgw.config import ConfigError
 from pitgw.config.models import (
     AdapterConfig,
     GatewayConfig,
@@ -25,8 +27,10 @@ from pitgw.config.models import (
     Telegram,
 )
 from pitgw.gateway import Gateway
+from pitgw.ipc.client import ConnectionFailure
 from pitgw.ipc.server import AdapterServer
 from pitgw.policy import Method
+from pitgw.protocol.framing import decode_frame, encode_frame
 from pitgw.protocol.schema import Admission, CancelParams, StatusResult
 from tests.integration.test_ipc_transport import accepted, connect_client
 from tests.integration.test_ipc_transport import config as config
@@ -300,3 +304,223 @@ async def test_stalled_subprocess_shutdown_escalates(
             session = adapter.sessions.get(10)
             assert session is not None and session.interrupted
     await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply_order", ["settled-first", "ack-first", "no-settlement"])
+async def test_abort_waits_for_evidence_before_closing_stdin(
+    config: AdapterConfig,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_order: str,
+) -> None:
+    config = replace(
+        config,
+        pi=replace(
+            config.pi,
+            working_directory=str(workspace),
+            session_directory=str(workspace),
+        ),
+        limits=replace(config.limits, cancel_timeout_seconds=0.1),
+    )
+    sessions = Adapter(config).sessions
+    session = sessions.replace(10)
+    path = sessions.root / session.generation / "synthetic-1.jsonl"
+    stdout = asyncio.StreamReader()
+    stdin = MagicMock(spec=asyncio.StreamWriter)
+    stdin.drain = AsyncMock()
+    cancellation = asyncio.Event()
+    closed = asyncio.Event()
+    stdin.is_closing.side_effect = closed.is_set
+
+    def close() -> None:
+        if not closed.is_set():
+            closed.set()
+            stdout.feed_eof()
+
+    stdin.close.side_effect = close
+
+    def reply(record: dict[str, object]) -> None:
+        # Pi's EOF shutdown stops forwarding lifecycle events.
+        if not closed.is_set():
+            stdout.feed_data(encode_frame(record, 4096))
+
+    def write(frame: bytes) -> None:
+        request = decode_frame(frame, 4096)
+        success = {
+            "type": "response",
+            "id": request["id"],
+            "command": request["type"],
+            "success": True,
+        }
+        if request["type"] == "get_state":
+            reply(
+                {
+                    **success,
+                    "data": {
+                        "sessionId": "synthetic-1",
+                        "sessionFile": str(path),
+                        "isStreaming": False,
+                        "isCompacting": False,
+                        "pendingMessageCount": 0,
+                    },
+                }
+            )
+        elif request["type"] == "prompt":
+            reply({**success, "data": {"disposition": "started"}})
+            cancellation.set()
+        else:
+            assert request["type"] == "abort"
+            settled: dict[str, object] = {"type": "agent_settled", "aborted": True}
+            records = (
+                [settled, success]
+                if reply_order == "settled-first"
+                else [success, settled]
+                if reply_order == "ack-first"
+                else [success]
+            )
+            for record in records:
+                asyncio.get_running_loop().call_soon(reply, record)
+
+    async def exit_after_eof() -> int:
+        await closed.wait()
+        return 0
+
+    stdin.write.side_effect = write
+    child = MagicMock(spec=asyncio.subprocess.Process)
+    child.stdin, child.stdout = stdin, stdout
+    child.wait = AsyncMock(side_effect=exit_after_eof)
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=child)
+    )
+    monkeypatch.setattr(native, "_signal", lambda *args: False)
+    async with asyncio.timeout(2):
+        result = await native.run(config, sessions, session, "synthetic", cancellation)
+
+    assert closed.is_set()
+    if reply_order == "no-settlement":
+        assert (result.outcome, result.reason) == (
+            "uncertain",
+            "cancellation_unverified",
+        )
+    else:
+        assert (result.outcome, result.reason) == ("cancelled", "cancel_requested")
+        assert result.locator == ("synthetic-1", str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", ["busy", "rate-limit"])
+async def test_rejected_telegram_update_is_not_run_after_redelivery(
+    config: AdapterConfig,
+    workspace: Path,
+    rejection: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = GatewayConfig(
+        Telegram(allowed_user_ids=(10,)),
+        RPCClient(config.server.socket_path, "synthetic"),
+        Storage(str(workspace / "gateway.db")),
+        GatewayLimits(rate_limit_messages=1),
+        config.logging,
+        os.geteuid(),
+    )
+    first = Gateway(settings)
+    bot = MagicMock(spec=Bot)
+    bot.send_message = AsyncMock()
+    ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
+    ctx.bot.username = "test_bot"
+
+    def update(number: int) -> Update:
+        return Update.de_json(
+            {
+                "update_id": number,
+                "message": {
+                    "message_id": number,
+                    "date": 1,
+                    "chat": {"id": 10, "type": "private"},
+                    "from": {"id": 10, "is_bot": False, "first_name": "Synthetic"},
+                    "text": "synthetic prompt",
+                },
+            },
+            bot,
+        )
+
+    if rejection == "busy":
+
+        async def hold_delivery() -> None:
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(hold_delivery())
+        first.deliveries.add(task)
+        expected = "Nothing was queued"
+    else:
+        assert not first.over_limit(10)
+        expected = "Rate limit reached"
+    try:
+        await first.update(update(42), ctx)
+        assert expected in bot.send_message.call_args.kwargs["text"]
+    finally:
+        await first.shutdown(None)
+    bot.send_message.reset_mock()
+    restarted = Gateway(settings)
+    get_client = AsyncMock(side_effect=ConnectionFailure("synthetic adapter"))
+    monkeypatch.setattr(restarted, "get_client", get_client)
+    await restarted.update(update(42), ctx)
+    get_client.assert_not_awaited()
+    bot.send_message.assert_not_awaited()
+
+    await restarted.update(update(43), ctx)
+    get_client.assert_awaited_once()
+
+
+@pytest.fixture
+def service_cgroup(workspace: Path) -> tuple[Path, Path, Path]:
+    membership = workspace / "membership"
+    membership.write_text("0::/system.slice/pitgw-rpc.service\n")
+    hierarchy = workspace / "cgroups"
+    unit = hierarchy / "system.slice/pitgw-rpc.service"
+    unit.mkdir(parents=True)
+    (unit / "cgroup.stat").write_text("nr_descendants 0\nnr_dying_descendants 0\n")
+    (unit / "cgroup.procs").write_text(f"{os.getpid()}\n")
+    return membership, hierarchy, unit
+
+
+def test_startup_verification_accepts_only_the_current_process(
+    service_cgroup: tuple[Path, Path, Path],
+) -> None:
+    membership, hierarchy, _ = service_cgroup
+    cli._verify_adapter_unit(membership, hierarchy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "remaining", ["previous-pi", "subgroup", "unreadable", "wrong-unit"]
+)
+async def test_admission_stays_closed_without_clean_unit(
+    config: AdapterConfig,
+    service_cgroup: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    remaining: str,
+) -> None:
+    membership, hierarchy, unit = service_cgroup
+    if remaining == "previous-pi":
+        (unit / "cgroup.procs").write_text(f"{os.getpid()}\n{os.getpid() + 1}\n")
+    elif remaining == "subgroup":
+        (unit / "cgroup.stat").write_text("nr_descendants 1\n")
+    elif remaining == "unreadable":
+        (unit / "cgroup.procs").unlink()
+    else:
+        membership.write_text("0::/system.slice\n")
+    verify = cli._verify_adapter_unit
+    monkeypatch.setattr(
+        cli, "_verify_adapter_unit", lambda *_: verify(membership, hierarchy)
+    )
+    adapter = MagicMock(
+        side_effect=AssertionError("adapter initialized before unit check")
+    )
+    monkeypatch.setattr(cli, "Adapter", adapter)
+
+    with pytest.raises(ConfigError):
+        await cli._serve_adapter(config)
+    adapter.assert_not_called()
+    assert not Path(config.server.socket_path).exists()

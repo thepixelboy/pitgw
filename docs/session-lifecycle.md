@@ -19,11 +19,14 @@ association remains pinned to the original generation throughout. Recovery
 markers survive adapter interruption. Interrupted prompts are never replayed.
 
 Cancellation is owner- and generation-bound. It can stop admission before
-launch or request Pi's native abort during execution. If cancellation cannot
-be established, report uncertainty. Process exit and signal delivery alone
+launch or request Pi's native abort during execution. Keep stdin open
+until correlated abort acknowledgement and any required settlement arrive
+or the cancellation deadline expires. If cancellation cannot be established,
+report uncertainty. Process exit and signal delivery alone
 are insufficient cleanup evidence. When group cleanup cannot be verified,
 the adapter exits unsuccessfully and systemd owns exceptional unit cleanup.
-Operations are never re-admitted in that adapter instance.
+Operations are never re-admitted in that adapter instance. The next
+instance checks its systemd unit for leftover processes before opening IPC.
 
 Missing, damaged or interrupted owned transcripts are preserved. An
 explicit `/new` can replace the association once execution is no longer

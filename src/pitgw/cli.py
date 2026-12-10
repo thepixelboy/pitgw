@@ -7,6 +7,7 @@ import signal
 import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace
 from importlib.metadata import version
+from pathlib import Path
 from typing import NoReturn
 
 from pitgw.adapter import Adapter
@@ -205,7 +206,35 @@ def _require_systemd(peer_uids: tuple[int, ...]) -> None:
         raise ConfigError("services require separate unprivileged Unix users")
 
 
+def _verify_adapter_unit(membership: Path, hierarchy: Path) -> None:
+    """Check that the current process is alone in its nondelegated systemd unit."""
+    try:
+        entries = membership.read_text(encoding="utf-8").splitlines()
+        if len(entries) != 1 or not entries[0].startswith("0::/"):
+            raise ConfigError("adapter requires a visible unified systemd cgroup")
+        unit = Path(entries[0][3:])
+        if ".." in unit.parts or not unit.name.endswith(".service"):
+            raise ConfigError("adapter requires a dedicated systemd service cgroup")
+        group = hierarchy.joinpath(*unit.parts[1:])
+        counts = (group / "cgroup.stat").read_text(encoding="ascii").splitlines()
+        descendants = [
+            line.split()[1:]
+            for line in counts
+            if line.split()[:1] == ["nr_descendants"]
+        ]
+        with (group / "cgroup.procs").open("rb") as members:
+            # One PID and its trailing LF easily fit in this read.
+            alone = members.read(64) == f"{os.getpid()}\n".encode("ascii")
+    except (OSError, UnicodeError):
+        raise ConfigError("adapter cannot verify systemd cgroup membership") from None
+    if descendants != [["0"]] or not alone:
+        raise ConfigError(
+            "adapter cannot start: systemd unit has other processes or subgroups"
+        )
+
+
 async def _serve_adapter(config: AdapterConfig) -> None:
+    _verify_adapter_unit(Path("/proc/self/cgroup"), Path("/sys/fs/cgroup"))
     loop = asyncio.get_running_loop()
     owner = asyncio.current_task()
     if owner is None:
