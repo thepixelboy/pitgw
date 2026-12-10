@@ -1,6 +1,6 @@
 # Phase 2C.1 process containment research
 
-**Recommendation for approval.** Use one Linux cgroups v2 backend for
+**Approved containment direction.** Use one Linux cgroups v2 backend for
 `pitgw-rpc` in the MVP. Create a dedicated domain leaf for each operation
 and use atomic child placement, a pidfd for the direct child, and
 `cgroup.kill` plus a verified empty scope for final cleanup. Keep systemd
@@ -8,9 +8,11 @@ optional as a deployment manager. Both systemd and direct execution
 require an explicitly provisioned delegation and a qualified execution
 profile. Refuse native work when the required guarantees are unavailable.
 
-This is a design proposal against baseline `76238a2`. No Pi process,
-Linux containment test, host configuration, or systemd operation was
-executed for this research. The baseline has no `docs/deployment.md`.
+The containment design was researched against `76238a2` and reviewed at
+`5a5be7b`. The launch component and control-plane profile below still
+require approval. This research did not run Pi, Linux containment tests
+or systemd operations, or change host configuration. The baseline has
+no `docs/deployment.md`.
 Deployment requirements were taken from the [architecture](architecture.md#13-deployment),
 [security](security.md#20-deployment-hardening),
 [configuration](configuration.md), and [Unix transport guide](unix-transport.md).
@@ -91,10 +93,9 @@ can give Pi the adapter's migration authority within the subtree. At
 minimum a qualified execution environment must prevent the payload and
 its descendants from controlling the management subtree, accessing an
 alternate writable cgroup view, or obtaining migration through an
-external manager. A proposed reference profile gives the workload a
-private mount view with cgroup controls masked or read-only, with
-namespace or mandatory-access controls to close alternate access and
-manager routes. A cgroup namespace by itself changes visibility.
+external manager. The proposed reference uses an [enforcing SELinux policy](#control-plane-separation-recommendation).
+A private mount view with cgroup controls masked or read-only can add
+defense in depth. A cgroup namespace by itself changes visibility.
 `nsdelegate` adds kernel delegation rules only when configured by the
 host. Mount namespace setup also needs authority in its owning user
 namespace. A deployment-provisioned view or an allowed, qualified user
@@ -119,8 +120,9 @@ within a cgroup cannot undo completed remote actions. [PiTGW isolation limits](s
 
 ### Launch boundary
 
-Recommend a small audited, unprivileged native launch shim invoked
-inside the adapter. Use `clone3` with `CLONE_INTO_CGROUP` and
+Recommend a small audited, unprivileged native launch component invoked
+inside the adapter. See the [launch component recommendation](#native-launch-component-recommendation)
+for the language, interface and build. Use `clone3` with `CLONE_INTO_CGROUP` and
 `CLONE_PIDFD` against the verified leaf fd. This creates the direct
 child in the operation scope and gives the parent a stable handle
 from creation. The current supported Python `subprocess` interface
@@ -242,40 +244,212 @@ exclusive ownership and capacity accounting can be re-established.
 
 ### Conflicts, alternatives, and approval gates
 
-- **Provisioning and optional systemd.** Keep one backend and qualify
-  both delivery paths subject to delegation. Universal direct execution
-  or universal unprivileged LXC support is incompatible with verified
-  containment. Approve a fail-closed deployment boundary, Linux floor,
-  finite descendant task budget, and the native launch shim. A
-  systemd-only transient-service backend is the main alternative if
-  packaging or host policy rules out the shim. A broader privileged
-  broker or a backend that only sends group signals would change the
-  approved threat model or deployment contract and needs separate
-  approval.
-- **Migration controls.** Approve the required control-plane restriction
-  and select a reference deployment that proves it without elevated
-  normal execution. If private workload views cannot be qualified, an
-  administrator-enforced mandatory-access profile or separately
-  provisioned management identity is an alternative for review. A
-  different Pi UID also needs an explicit change to the registry's
-  transcript ownership contract. Do not qualify a host that cannot
-  enforce separation in the agreed threat model.
-- **Restart identity and reaping.** Approve durable scope-binding and
-  removal metadata, the stable-anchor requirement, and the distinction
-  between direct-child reaping during normal operation and verified
-  cessation with an external reaper after adapter death. If the
-  contract instead requires collecting the original wait status after
-  adapter death, use a durable external owner such as a transient
-  service and review that architecture. Approve conservative quarantine
-  for missing armed scopes. Automatic recovery across a replaced
-  hierarchy needs durable manager or host evidence and is deferred.
+- **Approved boundaries.** The delegated backend, Linux floor subject
+  to qualification, finite task budget, optional systemd, restart
+  identity, cleanup ordering, reaping and quarantine are approved.
+  Direct and unprivileged LXC deployments remain capability-dependent.
+- **Pending choices.** Approve the [C extension and packaging change](#native-launch-component-recommendation)
+  and the [mandatory deployment policy](#control-plane-separation-recommendation).
+  Using an external owner to preserve wait status after adapter death
+  would change the approved architecture. Automatic recovery across a
+  replaced hierarchy still requires durable manager or host evidence
+  and is deferred.
 
-### Specification amendments after approval
+## Native launch component recommendation
+
+**Use a private C11 CPython extension.** Keep it in the adapter's
+process so the adapter is the parent of the contained child. Use the
+public CPython 3.12 Limited API and Linux UAPI headers, with libc as
+the only additional native system interface. Keep the extension off
+the gateway and static configuration-inspection paths. The current
+Python `subprocess` API does not expose the required atomic placement.
+[clone(2)][clone] · [Python subprocess][py-subprocess] · [CPython Stable ABI][py-abi]
+
+| Alternative | Trade-off |
+| --- | --- |
+| C extension | Keeps one direct child, one pidfd owner and one wait path. Adds a small C memory-safety and post-clone review surface plus a native wheel build. Selected. |
+| Standalone C executable | Avoids the Python ABI, but a normally spawned launcher adds a separate process outside the operation leaf. It needs its own crash accounting and a reliable handoff for gate, pidfd and wait status. Sending a pidfd does not transfer parenthood. Viable only with a revised ownership and recovery contract. [clone(2)][clone] · [wait(2)][wait] |
+| Rust or generated bindings | Rust can improve memory safety in parent-side parsing. The raw syscall and post-clone code still need an unsafe-boundary audit. A Rust toolchain and a binding/build stack add upkeep for one private function. |
+| Pure Python or `ctypes` | `Popen`, a later cgroup move, and a Python callback in the cloned child do not fit atomic placement and safe pre-exec constraints. Loading a separately built native shim with `ctypes` still needs binary packaging and a separately maintained FFI contract. [clone(2)][clone] · [Python subprocess][py-subprocess] · [pthread_atfork(3)][atfork] |
+
+**Proposed interface and ownership.** One private call takes a pinned
+operation leaf fd, a pinned deployment-qualified ELF entry point, a
+verified working-directory fd, bounded argv and environment snapshots,
+and the prepared stdio, gate and setup-error pipe ends. Python owns the
+durable launch authorization, scope, I/O watchers, deadlines, and gate
+release. The native call clones into the verified leaf with a new fd
+table and obtains the pidfd at creation. Use `SIGCHLD` parentage. The
+adapter owns the returned pidfd, uses it for signalling and readiness
+to reap, and calls `waitid(P_PIDFD)` exactly once to consume exit status.
+Require a compatible `SIGCHLD` disposition and exclude overlapping
+generic waiters for this child. A numeric PID is only a live diagnostic
+or corroborating observation under that handle. The extension neither
+issues registry receipts nor owns restart recovery. [clone(2)][clone]
+· [wait(2)][wait] · [Python os][py-os] · [Python signal][py-signal]
+
+**Failure boundary.** Validate lengths, NULs, descriptor roles and
+allocation arithmetic before cloning. Prepare native buffers and the
+result holder before the call that can create a child. Avoid fallible
+result assembly that could lose the pidfd after creation. Before exec,
+run only a fixed, audited sequence of async-signal-safe operations and
+reviewed Linux syscalls. This includes descriptor cleanup and remapping,
+resetting signal state, the one-shot gate, and descriptor-based exec.
+Block inherited signal handlers during setup. Do not call Python,
+allocate, log, or perform arbitrary callbacks in the child. Keep only
+intentional descriptors during setup and only stdio at exec. The
+trusted ELF entry is eligible for descriptor-based exec with
+close-on-exec. Handle script-based Pi installations behind that entry.
+Report a fixed setup stage and errno on the private error pipe and exit
+if setup fails. Expose sanitized diagnostics in Python. If launch or
+handoff is uncertain, close the gate, retain the charge, and reconcile
+the armed leaf and any obtained pidfd under the normal deadline. An
+exec indication does not establish Pi readiness. [execveat(2)][execveat]
+· [close_range(2)][close-range] · [pthread_atfork(3)][atfork]
+
+**Build and distribution.** Keep uv for dependency management, locking
+and the build frontend. Replace the pinned `uv_build` backend with a
+pinned `setuptools.build_meta` backend when native implementation is
+approved. Astral documents `uv_build` as pure-Python only. Use one
+small conditional extension declaration in the existing `src` layout,
+with build-only tooling and no new Python runtime dependency. A Linux
+production build must fail if it cannot build the extension. Include
+the C sources and necessary project headers in the sdist and document
+the C compiler and target Linux UAPI headers. Source builds must never
+fetch a precompiled helper. [uv build backend][uv-backend]
+· [Setuptools extension guide][setuptools-extension]
+
+Start with standard CPython 3.12–3.14 on Linux `x86_64` and `aarch64`
+with glibc. Propose `cp312-abi3` wheels for both architectures, with
+`manylinux_2_28` as the candidate libc baseline subject to artifact
+audit and clean-install tests. ABI and libc tags do not establish
+kernel or policy suitability. Defer free-threaded CPython, musl and
+other production architectures until qualified. Keep pure-Python
+development and configuration inspection available from source on
+macOS. An unsupported adapter runtime must refuse real supervision
+at startup with an actionable diagnostic. A Python-only development
+artifact cannot serve as the production wheel. [CPython Stable ABI][py-abi]
+· [Python 3.14 free threading][py-free-threaded] · [Wheel compatibility tags][wheel-tags]
+· [PyPA manylinux][manylinux]
+
+Before distribution, audit the C boundary and fd/signal ownership with
+independent review, compiler warnings, static analysis and sanitizer
+tests where compatible. Test malformed setup input, pre- and post-clone
+failure, inherited fds and signals, early exit, lost return, cancellation,
+and unique reaping under concurrent Python threads. Build release
+wheels from the sdist with pinned toolchains and image digests, inspect
+ELF dependencies and ABI tags, record provenance and an SBOM, and
+smoke-test on each claimed architecture and Python version. A verified
+binary and a qualified running deployment are separate gates.
+[PyPA auditwheel][auditwheel]
+
+## Control-plane separation recommendation
+
+**Use administrator-installed, enforcing SELinux type enforcement for
+the reference deployment.** Retain one dedicated Unix UID for the
+adapter and Pi, with distinct mandatory supervisor and workload
+domains. The gateway retains its separate UID and IPC authentication.
+Root or a host administrator is needed to install policy, label assets
+and provision delegation. Routine adapter and Pi execution uses the
+ordinary configured UID with no ambient capabilities, setuid helper,
+privileged broker, or runtime policy changes. Keep the policy, entry
+point, launcher, installed adapter code, and supervisor startup inputs
+outside the workload's write authority. The reference profile does not
+require the adapter to create user or mount namespaces. [Linux LSM guide][lsm]
+· [SELinux custom policies][selinux-guide]
+
+| Approach | Fit with the approved registry and deployment contract |
+| --- | --- |
+| Private mount namespace | A read-only or masked cgroup view limits access through that view. It does not by itself control other views, peer process access, inherited fds or local service requests. Mount setup also needs authority in the owning user namespace and may be limited by host or LXC policy. Use as optional hardening after the enforcement boundary qualifies. [Mount namespaces][mount-namespaces] · [User namespaces][user-namespaces] · [setns(2)][setns] |
+| SELinux type enforcement | The kernel checks the subject domain and object labels in addition to Unix permissions. Domains can differ with the same UID. Grant supervisor access to the delegated controls and deny workload management access across aliases. The effective policy, labels, transitions and indirect paths need qualification. Selected. [SELinux custom policies][selinux-guide] · [SELinux permissions][selinux-permissions] |
+| Other mandatory controls | A separately reviewed AppArmor profile could be viable, with its own path, mount, process and IPC verification. It is not interchangeable with SELinux policy. Landlock alone at the Linux 5.14 floor does not provide the required filesystem, process and IPC mediation as a complete profile. [Linux LSM guide][lsm] · [Landlock kernel documentation][landlock] |
+| Different Unix UIDs | Can separate cgroup DAC authority, but an unprivileged adapter cannot switch to an arbitrary Pi UID. Existing private directories and transcript checks require adapter ownership. A split needs an approved launcher/identity model and a new session ownership and credential-sharing contract. Do not loosen permissions to make it work. [setuid(2)][setuid] · [Registry filesystem checks](../src/pitgw/sessions/files.py) · [Registry security model](session-registry.md) |
+
+**Enforced transition.** Start the adapter in the supervisor domain.
+The gated native child runs only fixed trusted setup code in that
+domain. Its first exec uses a deployment-controlled, immutably installed
+ELF entry point with a dedicated label. The policy requires a transition
+to the workload domain and denies execution of that entry in the
+supervisor domain (`execute_no_trans`). A wrapper for a Node-based Pi
+installation can invoke the fixed Pi runtime and script after entry
+into the workload domain, preserving the argv contract, stdio and
+direct-child identity. The deployment owns that entry point and any
+wrapper. A generic script or service label alone is insufficient.
+Qualify the actual transition with `no_new_privs` and `nosuid` settings.
+Where required, permit the specific transition under the SELinux
+`nnp_nosuid_transition` policy capability and applicable permissions.
+Do not disable hardening to force a transition. [SELinux permissions][selinux-permissions]
+· [SELinux transition rules][selinux-transitions] · [Kernel no-new-privileges documentation][nnp]
+· [Pi execution settings](configuration.md#52-pi-execution-settings)
+
+**Authority and storage.** Give the supervisor the narrowly delegated
+cgroup authority and applicable access to signal and inspect its child.
+Deny the workload and its descendants cgroup writes, migration and
+management operations, authorization to enter the supervisor domain,
+and interference with the adapter or other management processes.
+Qualify object labels across actual mounts. Cover access to management
+fds, process inspection or injection, privileged local manager IPC,
+and brokered process creation. Permit only intentional child pipes and
+required profile resources. Keep adapter registry and auxiliary files,
+scope bindings, locks, IPC runtime paths and credentials in protected
+locations distinct from writable Pi session and profile storage. Give
+both domains the needed rights over the same adapter-owned transcripts
+and private directories, preserving the existing UID, mode and exact
+path checks. Verify labels on newly created and restored files. No
+per-user OS isolation is implied. Provider credentials remain scoped to
+Pi. Gateway credentials must stay inaccessible. An unconfined service
+sharing that UID, an exposed manager, or untrusted policy changes
+invalidate the deployment assumptions. [Kernel delegation][delegation]
+· [SELinux custom policies][selinux-guide] · [SELinux permissions][selinux-permissions]
+· [PiTGW isolation limits](security.md#131-isolation-limitations)
+
+| Deployment | Proposed qualification boundary |
+| --- | --- |
+| Systemd | Provision the stable delegation and enter the supervisor domain through the approved unit or launcher. Verify actual enforcement even when `SELinuxContext=` is configured. Keep the supervisor's delegated subtree writable and its capability set unprivileged. The child's mandatory transition remains the same. [systemd execution controls][sd-exec] · [systemd delegation][sd-delegate] |
+| Without systemd | A trusted, administrator-provisioned launcher or init enters the same supervisor domain and delegated anchor. Normal operation needs no service manager or privileged request. An ordinary shell with no configured transition and delegation cannot qualify. [Kernel delegation][delegation] · [SELinux custom policies][selinux-guide] |
+| Unprivileged LXC | Requires host SELinux enforcement, policy and labels valid in the container, compatible LXC confinement and UID mapping, and permitted delegation, launch and wait operations. LXC's context setting alone does not establish the inner transition or cgroup authority. Qualify an actual host-managed profile before claiming support. Keep the container unprivileged and its security profiles enforced. When the necessary kernel interfaces cannot be permitted within a qualified policy, refuse the deployment. [LXC configuration manual][lxc-config] · [Linux LSM guide][lsm] |
+
+**Fail closed.** Qualify the loaded policy and enforcing domains, the
+entry and executable chain, the cgroup anchor, and the actual
+namespace, seccomp and permission set before enabling real work. Use a
+trusted synthetic probe through the same gate and entry point. Check
+kernel-observed domain and membership tied to the concrete child,
+without trusting a workload-reported label. Include positive controls
+for adapter management and transcript restore, and negative controls
+for workload management operations, including atomic placement outside
+its own scope, indirect manager access, and access through alternate
+visible paths. Use a disposable scope and require evidence the denial
+exercise reached the intended policy boundary. The kernel applies
+cgroup attachment restrictions to atomic placement. Qualify effective
+policy under the deployed kernel. Require requalification after
+policy, label, runtime or deployment changes. Bind restart evidence to
+the qualified deployment profile in effect for the original scope. A
+probe after restart only tests the current profile. A disabled or
+permissive policy, missing transition, unavailable evidence, or failed check blocks
+native admissions. If enforcement may have been lost during an active
+or unreconciled operation, terminate the verified scope when possible
+and preserve quarantine unless containment can still be established.
+An empty leaf alone cannot repair a gap in enforcement. Static
+configuration inspection remains available without executing anything.
+These are planned checks. No systemd, direct or LXC profile has been
+empirically qualified in this phase. [Linux process security attributes][proc-attr]
+· [SELinux enforcing modes and policies][selinux-guide] · [Atomic placement rules][clone]
+
+**Amendment requiring approval.** Make an enforcing, qualified
+control-plane policy a Linux production prerequisite. Support direct
+execution and unprivileged LXC only where that prerequisite and
+delegation are available. Plain shared-UID DAC plus namespace masking
+does not meet the approved guarantee. Making all SELinux-free hosts or
+stock LXC environments production targets would require another
+qualified profile or an explicit change to the launch and ownership
+architecture. Keep Phase 2C.2 gated on approval of this reference
+profile and the C extension packaging change.
+
+## Specification amendments after approval
 
 | Document | Amendment |
 | --- | --- |
-| [Architecture](architecture.md) and [MVP](mvp.md) | Define cgroups v2 as the single Linux production backend, atomic placement and the optional systemd provisioning role. Clarify that direct execution requires a delegated environment and that the native component requires build and supply-chain review. |
-| [Security](security.md) and [configuration](configuration.md) | Define how administrators select the protected delegation, scope ownership and workload view, task limits, and fail-closed start checks. Update service hardening guidance where it conflicts with a writable supervisor subtree. Keep inspection mode free of real launches and privileged setup. |
+| [Architecture](architecture.md) and [MVP](mvp.md) | Define cgroups v2 as the single Linux production backend, atomic placement and the optional systemd provisioning role. Clarify the Linux architecture, Python ABI and approved deployment capability gates. Document the extension's build and supply-chain requirements. |
+| [Security](security.md) and [configuration](configuration.md) | Define how administrators select the protected delegation, scope ownership, qualified mandatory policy and entry point, task limits and fail-closed start checks. Update service hardening guidance where it conflicts with a writable supervisor subtree. Keep inspection mode free of real launches and privileged setup. |
 | [Lifecycle](session-lifecycle.md) and [registry guide](session-registry.md) | Define the durable binding and reap/empty evidence, timeout escalation, restart and removal order, and quarantine rules. Keep one-shot launch, admission generation, transcript fingerprints and native correlation semantics. |
 | Future deployment guide | Document a validated systemd profile, direct provisioning and applicable LXC prerequisites. Include the service-wide stop boundary and operator handling of unresolved scopes. |
 
@@ -322,3 +496,22 @@ follow from the present research.
 [sd-kill]: https://www.freedesktop.org/software/systemd/man/262/systemd.kill.html#KillMode=
 [sd-bus]: https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html
 [lxc-config]: https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html
+[atfork]: https://man7.org/linux/man-pages/man3/pthread_atfork.3.html
+[execveat]: https://man7.org/linux/man-pages/man2/execveat.2.html
+[close-range]: https://man7.org/linux/man-pages/man2/close_range.2.html
+[py-abi]: https://docs.python.org/3.12/c-api/stable.html
+[py-free-threaded]: https://docs.python.org/3.14/howto/free-threading-extensions.html
+[uv-backend]: https://docs.astral.sh/uv/concepts/build-backend/
+[setuptools-extension]: https://setuptools.pypa.io/en/stable/userguide/ext_modules.html
+[wheel-tags]: https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/
+[manylinux]: https://github.com/pypa/manylinux
+[auditwheel]: https://github.com/pypa/auditwheel
+[lsm]: https://docs.kernel.org/admin-guide/LSM/index.html
+[landlock]: https://docs.kernel.org/userspace-api/landlock.html
+[selinux-guide]: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html-single/using_selinux/index
+[selinux-permissions]: https://github.com/SELinuxProject/selinux-notebook/blob/main/src/object_classes_permissions.md
+[selinux-transitions]: https://github.com/SELinuxProject/selinux-notebook/blob/main/src/lsm_selinux.md
+[nnp]: https://docs.kernel.org/userspace-api/no_new_privs.html
+[setns]: https://www.man7.org/linux/man-pages/man2/setns.2.html
+[setuid]: https://man7.org/linux/man-pages/man2/setuid.2.html
+[proc-attr]: https://man7.org/linux/man-pages/man5/proc_pid_attr.5.html
