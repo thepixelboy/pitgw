@@ -1,10 +1,13 @@
 """Protected descriptor-relative storage and read-only Pi transcript checks."""
 
+import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -35,6 +38,65 @@ _RECORD_TYPES = frozenset(
         "session_info",
     }
 )
+
+
+MAX_DIRECTORY_ENTRIES = 4096
+EMPTY_NAMESPACE = hashlib.sha256().hexdigest()
+
+type Stamp = tuple[str, str, int, int, int, int, int, int]
+
+
+def stamp(info: os.stat_result) -> Stamp:
+    return (
+        *identity(info),
+        info.st_uid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+@dataclass(frozen=True)
+class FileEvidence:
+    stamp: Stamp
+    digest: str
+
+    @property
+    def identity(self) -> Identity:
+        return self.stamp[:2]
+
+
+def namespace(parent: int, *, exclude: str | None = None) -> str:
+    """Fingerprint a bounded directory inventory. Never select its entries."""
+    entries: list[tuple[bytes, Identity]] = []
+    try:
+        # Use an independent directory offset.
+        fd = os.open(".", _DIR | os.O_RDONLY, dir_fd=parent)
+        try:
+            with os.scandir(fd) as listing:
+                for entry in listing:
+                    if entry.name == exclude:
+                        continue
+                    if len(entries) >= MAX_DIRECTORY_ENTRIES:
+                        raise UnsafeStorage(
+                            "session directory exceeds inspection budget"
+                        )
+                    entries.append(
+                        (
+                            os.fsencode(entry.name),
+                            identity(entry.stat(follow_symlinks=False)),
+                        )
+                    )
+        finally:
+            os.close(fd)
+    except OSError:
+        raise UnsafeStorage("cannot inspect session directory") from None
+    digest = hashlib.sha256()
+    for name, metadata in sorted(entries):
+        digest.update(name + b"\0" + repr(metadata).encode("ascii") + b"\0")
+    return digest.hexdigest()
 
 
 def identity(info: os.stat_result) -> Identity:
@@ -172,20 +234,26 @@ def _regular(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _protected(info)
 
 
-def _record(file: BinaryIO, remaining: int) -> tuple[dict[str, object] | None, int]:
+def _record(
+    file: BinaryIO,
+    remaining: int,
+    update: Callable[[bytes], None],
+) -> tuple[dict[str, object] | None, int]:
     line = file.readline(min(MAX_RECORD_BYTES + 2, remaining + 1))
     if not line:
         return None, 0
     if len(line) > remaining:
         raise UnusableTranscript("transcript exceeds the inspection budget")
+    update(line)
     try:
         return decode_frame(line, MAX_RECORD_BYTES), len(line)
     except ProtocolError:
         raise UnusableTranscript("invalid transcript record") from None
 
 
-def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> None:
-    header, consumed = _record(file, MAX_TRANSCRIPT_BYTES)
+def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> str:
+    digest = hashlib.sha256()
+    header, consumed = _record(file, MAX_TRANSCRIPT_BYTES, digest.update)
     if (
         header is None
         or header.get("type") != "session"
@@ -198,9 +266,12 @@ def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> None:
     ):
         raise UnusableTranscript("invalid transcript header or session identity")
     ids: set[str] = set()
+    children: dict[str | None, list[str]] = defaultdict(list)
+    editable: set[str] = set()
+    references: list[tuple[str, str]] = []
     conversation = False
     while True:
-        record, size = _record(file, MAX_TRANSCRIPT_BYTES - consumed)
+        record, size = _record(file, MAX_TRANSCRIPT_BYTES - consumed, digest.update)
         if record is None:
             break
         consumed += size
@@ -220,6 +291,8 @@ def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> None:
             or not isinstance(record.get("timestamp"), str)
         ):
             raise UnusableTranscript("invalid transcript entry or lineage")
+        children[parent].append(rid)
+        _context_reference(record, kind, rid, ids, editable, references)
         ids.add(rid)
         if kind == "message":
             message = record.get("message")
@@ -227,12 +300,110 @@ def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> None:
                 message.get("role"), str
             ):
                 raise UnusableTranscript("invalid transcript message envelope")
-            if message["role"] in ("user", "assistant"):
+            if message["role"] in ("user", "assistant", "toolResult"):
                 if not isinstance(message.get("content"), (str, list)):
                     raise UnusableTranscript("invalid transcript conversation envelope")
-                conversation = True
+                editable.add(rid)
+                conversation |= message["role"] != "toolResult"
+        elif kind == "custom_message":
+            editable.add(rid)
     if not conversation:
         raise UnusableTranscript("transcript has no durable conversation")
+    _validate_branches(children, references)
+    return digest.hexdigest()
+
+
+def _context_reference(
+    record: dict[str, object],
+    kind: str,
+    rid: str,
+    earlier: set[str],
+    editable: set[str],
+    references: list[tuple[str, str]],
+) -> None:
+    match kind:
+        case "compaction":
+            target = record.get("firstKeptEntryId")
+            tokens = record.get("tokensBefore")
+            if (
+                not isinstance(record.get("summary"), str)
+                or type(tokens) not in (int, float)
+                or not isinstance(target, str)
+                or target != rid
+                and target not in earlier
+                or (
+                    "systemMessage" in record
+                    and not isinstance(record["systemMessage"], dict)
+                )
+            ):
+                raise UnusableTranscript("invalid transcript compaction")
+            if target != rid:
+                references.append((rid, target))
+        case "context_edit":
+            target = record.get("targetId")
+            replacement = record.get("replacement")
+            if (
+                not isinstance(target, str)
+                or target not in editable
+                or "replacement" not in record
+                or (
+                    replacement is not None
+                    and (
+                        not isinstance(replacement, dict)
+                        or not isinstance(replacement.get("content"), (str, list))
+                    )
+                )
+            ):
+                raise UnusableTranscript("invalid transcript context edit")
+            references.append((rid, target))
+        case "branch_summary":
+            source = record.get("fromId")
+            if (
+                not isinstance(source, str)
+                or source != "root"
+                and source not in earlier
+                or not isinstance(record.get("summary"), str)
+            ):
+                raise UnusableTranscript("invalid transcript branch summary")
+        case "model_change":
+            if not all(
+                isinstance(record.get(key), str) for key in ("provider", "modelId")
+            ):
+                raise UnusableTranscript("invalid transcript model change")
+        case "thinking_level_change":
+            if not isinstance(record.get("thinkingLevel"), str):
+                raise UnusableTranscript("invalid transcript thinking level")
+        case "custom_message":
+            if (
+                not isinstance(record.get("customType"), str)
+                or not isinstance(record.get("content"), (str, list))
+                or type(record.get("display")) is not bool
+            ):
+                raise UnusableTranscript("invalid transcript custom message")
+
+
+def _validate_branches(
+    children: dict[str | None, list[str]], references: list[tuple[str, str]]
+) -> None:
+    if not references:
+        return
+    # Index subtree intervals once. Following a parent chain for every
+    # reference would make an adversarial deep transcript quadratic.
+    stack = [(root, False) for root in reversed(children[None])]
+    starts: dict[str, int] = {}
+    ends: dict[str, int] = {}
+    while stack:
+        node, closing = stack.pop()
+        if closing:
+            ends[node] = len(starts)
+        else:
+            starts[node] = len(starts)
+            stack.append((node, True))
+            stack.extend((child, False) for child in reversed(children.get(node, [])))
+    if any(
+        not starts[target] <= starts[node] < ends[target] for node, target in references
+    ):
+        raise UnusableTranscript("transcript reference leaves its branch")
 
 
 @contextmanager
@@ -244,7 +415,7 @@ def transcript(
     expected: Identity | None,
     *,
     durable: bool = False,
-) -> Iterator[Identity]:
+) -> Iterator[FileEvidence]:
     """Inspect an exact Pi transcript and keep its inode pinned during handoff."""
     try:
         before = entry_stat(parent, name)
@@ -264,7 +435,7 @@ def transcript(
             raise UnusableTranscript("transcript identity changed")
         try:
             with os.fdopen(os.dup(fd), "rb") as stream:
-                _inspect(stream, pi_id, cwd)
+                digest = _inspect(stream, pi_id, cwd)
             after = os.fstat(fd)
             if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
                 after.st_size,
@@ -278,7 +449,7 @@ def transcript(
                 os.fsync(parent)
         except (OSError, UnsafeStorage):
             raise UnusableTranscript("cannot verify transcript identity") from None
-        yield actual
+        yield FileEvidence(stamp(opened), digest)
         try:
             verify_entry(parent, name, actual, fd)
             after = os.fstat(fd)

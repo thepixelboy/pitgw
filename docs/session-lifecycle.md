@@ -168,7 +168,8 @@ selected by a caller or by scanning for the newest session.
 | `recovery_required` | The historical association or pending replacement cannot be verified. Preserve evidence and keep ordinary admission closed. No inferred new conversation or implicit fallback. |
 
 A genuinely unused provisional session can be re-materialized after
-verified child cleanup and proof that no conversation was dispatched.
+verified child cleanup, a matching baseline directory inventory and
+proof that no conversation was dispatched.
 Bind its exact adapter association and verify Pi's new locator before
 use. An absent transcript after possibly dispatched input is ambiguous
 and enters `recovery_required`. An interrupted write that leaves a
@@ -247,9 +248,12 @@ and new adapter session ID. For an eligible damaged session, the intent also rec
 appropriate and use native `new_session` without `parentSession`, then
 verify the reported fresh session identity. With no existing session, a
 verified fresh launch can allocate the first association. A native
-`cancelled: true` is a veto. Retain the old association if it still
-verifies and produce `failed/session_vetoed`. An inconsistent veto
-enters recovery. Never promote a reported filename without file evidence.
+`cancelled: true` is a veto. Correlate the result and the post-replacement
+probe to the same child and verify that the child still reports its
+preflight locator. A provisionally relaunched child can have a different
+locator from the prior provisional association. Retain the old association
+if it still verifies and produce `failed/session_vetoed`. An inconsistent
+veto enters recovery. Never promote a reported filename without file evidence.
 
 For explicit replacement of a damaged transcript, cancellation before
 commit suppresses publication of the fresh association and shuts down
@@ -269,19 +273,38 @@ separate from the atomic database update. A crash can leave a newly
 created but uncommitted file. Retain it for recovery without selecting it
 automatically. Never copy transcript contents into SQLite.
 
+Before yielding authorization to start an external child, consume its
+one-shot claim and commit the possible launch, concrete incarnation,
+durable containment identity and bounded filesystem baseline. Record the
+directory and transcript identities and SHA-256 of verified transcript
+bytes. For provisional storage record the expected directory inventory
+and absent locator. Use the fresh directory for an explicit replacement
+of damaged history. Keep lengthy inspection, fingerprinting and file
+synchronization outside the write transaction, then recheck the
+association, operation fence and inspected filesystem metadata before
+committing. See the [supervisor boundary](session-registry.md#phase-2c-supervisor-contract).
+
 On restart, invalidate all prior memory-only child generations. Before
-admitting work, reconcile durable nonterminal operations and replacement
-intents, prove cleanup of previous children using deployment containment
-rather than a stored PID alone, and validate committed file identity.
+admitting work, hold exclusive adapter ownership and reconcile durable
+nonterminal operations and replacement intents. Prove cleanup of any
+possible launch through its durable containment identity, including when
+no process ID was published. Inspect the final filesystem state after
+cleanup. Require the current transcript and directory evidence to
+match the baseline, and independently reconcile any uncertain dispatch.
+An absent dispatch marker and a structurally valid transcript cannot
+establish that startup left the prior session unchanged. Matching
+fingerprints establish equality at the observation points and leave
+intervening writes and external side effects unknown.
 The prior association remains authoritative if replacement never committed.
 Use it only if it can be verified and no uncertain mutation could have
 affected it. Otherwise mark `recovery_required`. A replacement committed
 with its terminal metadata remains authoritative, even if the gateway
 missed its event. For an uncommitted explicit replacement of a damaged
 transcript, reconcile the intent and candidate child without opening the
-damaged transcript. After verified cleanup, keep the old association
-in `recovery_required` and preserve candidate files without adopting
-them. The user can explicitly request replacement again only after
+damaged transcript. Keep the old association in `recovery_required`
+and preserve candidate files without adopting them. Missing, changed
+or contradictory baseline evidence keeps the attempt unresolved.
+The user can explicitly request replacement again only after
 the previous attempt is reconciled. If ownership, cleanup or execution
 remains unresolved, keep mutation blocked. Orphan transcript retention
 policy remains for later review. The gateway uses IPC status and never

@@ -15,7 +15,7 @@ from pitgw.sessions.files import (
 )
 from pitgw.sessions.models import Identity, RegistryBusy, RegistryError, UnsafeStorage
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _APPLICATION_ID = 0x50495447
 _BUSY_SECONDS = 0.25
 _SCHEMA = (
@@ -42,6 +42,7 @@ _SCHEMA = (
         filename TEXT,
         file_dev TEXT,
         file_ino TEXT,
+        namespace TEXT,
         touched INTEGER NOT NULL DEFAULT 0 CHECK(touched IN (0, 1)),
         PRIMARY KEY(user_id, slot),
         UNIQUE(user_id, dir_id, filename),
@@ -60,6 +61,18 @@ _SCHEMA = (
         origin_connection TEXT NOT NULL,
         origin_id INTEGER NOT NULL CHECK(origin_id BETWEEN 1 AND 9007199254740991),
         child_id TEXT UNIQUE,
+        instance_id TEXT UNIQUE,
+        instance_session_gen TEXT,
+        baseline TEXT,
+        launch_stamps TEXT,
+        started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0, 1)),
+        preflight_id TEXT,
+        preflight_pi_id TEXT,
+        preflight_filename TEXT,
+        dispatch_id TEXT,
+        replacement_id TEXT,
+        terminal_id TEXT,
+        replacement TEXT CHECK(replacement IN ('vetoed', 'replaced')),
         preflight INTEGER NOT NULL DEFAULT 0 CHECK(preflight IN (0, 1)),
         dispatched INTEGER NOT NULL DEFAULT 0 CHECK(dispatched IN (0, 1)),
         cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0, 1)),
@@ -67,8 +80,17 @@ _SCHEMA = (
         cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN (0, 1)),
         abandoned INTEGER NOT NULL CHECK(abandoned IN (0, 1)),
         reported INTEGER NOT NULL DEFAULT 0 CHECK(reported IN (0, 1)),
-        CHECK(child_id IS NOT NULL OR (preflight = 0 AND cleaned = 0)),
-        CHECK(dispatched = 0 OR preflight = 1),
+        CHECK((instance_id IS NULL) = (baseline IS NULL)),
+        CHECK((instance_id IS NULL) = (instance_session_gen IS NULL)),
+        CHECK((instance_id IS NULL) = (launch_stamps IS NULL)),
+        CHECK(instance_id IS NULL OR child_id IS NOT NULL),
+        CHECK(instance_id IS NOT NULL OR (started = 0 AND cleaned = 0)),
+        CHECK(preflight_id IS NULL OR started = 1),
+        CHECK(preflight = 0 OR (preflight_id IS NOT NULL
+            AND preflight_pi_id IS NOT NULL AND preflight_filename IS NOT NULL)),
+        CHECK(dispatched = 0 OR (preflight = 1 AND dispatch_id IS NOT NULL)),
+        CHECK(replacement_id IS NULL OR (kind = 'new_session' AND dispatched = 1)),
+        CHECK(replacement IS NULL OR replacement_id IS NOT NULL),
         CHECK(abandoned = 0 OR kind = 'new_session'),
         CHECK(reported = 0 OR recovering = 1)
     )""",
@@ -236,7 +258,7 @@ class Database:
             for statement in _SCHEMA:
                 conn.execute(statement)
             conn.execute("PRAGMA application_id=1346982983")
-            conn.execute("PRAGMA user_version=1")
+            conn.execute("PRAGMA user_version=2")
             return
         actual = {
             row[0]
@@ -260,7 +282,10 @@ class Database:
             conn.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
             or conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
         ):
-            raise RegistryError("unsupported or uninitialized session database schema")
+            raise RegistryError(
+                "unsupported or uninitialized session database schema; preserve "
+                "the database and use a registry initialized for this version"
+            )
 
     def close(self) -> None:
         self._closed = True

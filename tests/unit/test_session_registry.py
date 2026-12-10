@@ -1,5 +1,6 @@
 """Registry behavior over real SQLite databases and synthetic Pi v3 files."""
 
+import hashlib
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -13,18 +14,26 @@ import pytest
 from pitgw.protocol.framing import encode_frame
 from pitgw.sessions.models import (
     Association,
-    CleanupEvidence,
+    NativeObservation,
     NativeSession,
     OperationKey,
     OperationKind,
     RegistryBusy,
     RegistryError,
     Rejected,
-    UnaffectedSessionEvidence,
     UnsafeStorage,
     UnusableTranscript,
 )
 from pitgw.sessions.registry import SessionRegistry
+from tests.fixtures.session_evidence import (
+    EXCLUSIVE,
+    SUPERVISOR,
+    Receipt,
+    cleanup,
+    preflight,
+    started,
+    terminal,
+)
 
 CONNECTION = "57e2df58-7fbe-41c5-9185-8774dfc45bd0"
 SYNTHETIC_TEXT = "synthetic conversation content and test-provider-credential"
@@ -37,7 +46,12 @@ class Paths:
     cwd: Path
 
     def open(self) -> SessionRegistry:
-        return SessionRegistry(str(self.database), str(self.root), str(self.cwd))
+        return SessionRegistry(
+            str(self.database),
+            str(self.root),
+            str(self.cwd),
+            supervisor=SUPERVISOR,
+        )
 
 
 @pytest.fixture
@@ -100,16 +114,19 @@ def synthetic_transcript(native: NativeSession) -> bytes:
 
 def persist(registry: SessionRegistry, user: int = 1) -> NativeSession:
     key = admit(registry, user)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         assert plan.restore_path is None
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     assert current(registry, user).state == "provisional"
     registry.mark_dispatch(child)
     Path(native.file_path).write_bytes(synthetic_transcript(native))
-    registry.confirm_cleanup(CleanupEvidence(child))
-    result = registry.finish(key, "succeeded", None, native=native)
+    ending = terminal(registry, child, native)
+    cleanup(registry, child)
+    result = registry.finish(key, "succeeded", None, native=ending)
     assert result.outcome == "succeeded"
     assert result.result_generation == current(registry, user).generation
     return native
@@ -127,7 +144,7 @@ def test_schema_permissions_and_reopened_metadata(
         assert private.stat().st_mode & 0o777 == 0o700
     assert not list(paths.database.parent.glob("*-journal"))
     with closing(sqlite3.connect(paths.database)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         dump = "\n".join(conn.iterdump())
     assert SYNTHETIC_TEXT not in dump
@@ -249,18 +266,23 @@ def test_user_routing_fences_cross_user_access_and_sql_input(
     with pytest.raises(RegistryError, match="invalid registry"):
         registry.admit(2, "prompt", None, "'; DROP TABLE owners; --", 1)
     key = admit(registry, 2)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.cancel(replace(key, operation_id="' OR 1=1 --"))
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         other = observe(plan.directory, plan.cwd)
         assert Path(one.file_path).parent.parent != plan.directory.parent
+    request = registry.request_observation(child, "preflight")
     with pytest.raises(UnusableTranscript, match="owned storage"):
-        registry.record_preflight(child, one)
+        registry.record_preflight(NativeObservation(request, one))
     with pytest.raises(Rejected, match="stale_operation"):
         registry.cancel(replace(key, user_id=1))
     with pytest.raises(Rejected, match="stale_operation"):
-        registry.mark_dispatch(replace(child, generation=str(uuid4())))
-    registry.record_preflight(child, other)
-    registry.confirm_cleanup(CleanupEvidence(child))
+        registry.mark_dispatch(replace(child, instance_id=str(uuid4())))
+    registry.record_preflight(NativeObservation(request, other))
+    cleanup(registry, child)
     registry.finish(key, "failed", "preflight_rejected")
     assert current(registry).generation == gen
     assert registry.check_association(1) is None
@@ -334,17 +356,19 @@ def test_restore_has_exact_path_and_detects_handoff_replacement(
     native = persist(registry)
     gen = current(registry).generation
     key = admit(registry, generation=gen)
-    child = registry.begin_child(key)
+    claim = registry.begin_child(key)
     file = Path(native.file_path)
-    with pytest.raises(UnusableTranscript, match="handoff"):
-        with registry.launch_plan(child) as plan:
+    with pytest.raises((UnusableTranscript, UnsafeStorage), match="changed"):
+        with registry.launch_plan(claim) as plan:
+            child = plan.child
+            started(registry, child)
             assert plan.restore_path == file
             assert plan.directory == file.parent
             file.rename(file.with_suffix(".saved"))
             file.write_bytes(synthetic_transcript(native))
-    with pytest.raises(UnusableTranscript, match="identity"):
-        registry.record_preflight(child, native)
-    registry.confirm_cleanup(CleanupEvidence(child))
+    with pytest.raises(UnusableTranscript, match="changed"):
+        preflight(registry, child, native)
+    cleanup(registry, child)
     assert registry.finish(key, "failed", "preflight_rejected").outcome == "uncertain"
 
 
@@ -354,25 +378,25 @@ def test_preflight_validates_the_trusted_observation(
     bad: str,
 ) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        if bad == "escape":
-            native = replace(
-                native, file_path=str(plan.directory / ".." / "other.jsonl")
-            )
-        elif bad == "cwd":
-            native = replace(native, cwd="/wrong")
-        elif bad == "id":
-            native = replace(native, pi_id="'; select users;")
-        elif bad == "relative":
-            native = replace(native, file_path="local.jsonl")
-        else:
-            Path(native.file_path).write_bytes(synthetic_transcript(native))
-        with pytest.raises(UnusableTranscript) as error:
-            registry.record_preflight(child, native)
-        assert native.file_path not in str(error.value)
-        assert str(plan.directory) not in str(error.value)
+    if bad == "escape":
+        native = replace(native, file_path=str(plan.directory / ".." / "other.jsonl"))
+    elif bad == "cwd":
+        native = replace(native, cwd="/wrong")
+    elif bad == "id":
+        native = replace(native, pi_id="'; select users;")
+    elif bad == "relative":
+        native = replace(native, file_path="local.jsonl")
+    else:
+        Path(native.file_path).write_bytes(synthetic_transcript(native))
+    with pytest.raises(UnusableTranscript) as error:
+        preflight(registry, child, native)
+    assert native.file_path not in str(error.value)
+    assert str(plan.directory) not in str(error.value)
     assert current(registry).pi_id is None
 
 
@@ -380,37 +404,44 @@ def test_provisional_can_rebind_only_after_clean_unused_operation(
     registry: SessionRegistry,
 ) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     with pytest.raises(Rejected, match="recovery_required"):
         registry.finish(key, "failed", "startup_failed")
-    registry.confirm_cleanup(CleanupEvidence(child))
-    assert registry.finish(key, "failed", "startup_failed").outcome == "failed"
+    cleanup(registry, child)
+    assert registry.finish(key, "failed", "preflight_rejected").outcome == "failed"
     gen = current(registry).generation
     fresh = admit(registry, generation=gen)
-    new_child = registry.begin_child(fresh)
-    with registry.launch_plan(new_child) as plan:
+    new_claim = registry.begin_child(fresh)
+    with registry.launch_plan(new_claim) as plan:
+        new_child = plan.child
+        started(registry, new_child)
         assert plan.restore_path is None
-        registry.record_preflight(new_child, observe(plan.directory, plan.cwd))
+        preflight(registry, new_child, observe(plan.directory, plan.cwd))
     assert current(registry).generation == gen
     assert current(registry).pi_id != native.pi_id
     with pytest.raises(Rejected, match="stale_operation"):
-        registry.confirm_cleanup(CleanupEvidence(child))
+        cleanup(registry, child)
 
 
 def test_dispatched_provisional_missing_file_requires_recovery(
     registry: SessionRegistry,
 ) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     registry.mark_dispatch(child)
-    registry.confirm_cleanup(CleanupEvidence(child))
-    outcome = registry.finish(key, "failed", "native_failure", native=native)
+    ending = terminal(registry, child, native)
+    cleanup(registry, child)
+    outcome = registry.finish(key, "failed", "native_failure", native=ending)
     assert outcome.outcome == "uncertain"
     assert registry.status(1).recovery_reason == "transcript_unusable"
     assert current(registry).state == "recovery_required"
@@ -422,31 +453,44 @@ def test_healthy_replacement_and_native_veto_preserve_previous_transcript(
     old = persist(registry)
     gen = current(registry).generation
     key = admit(registry, kind="new_session", generation=gen, request=2)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         assert plan.restore_path == Path(old.file_path)
-        registry.record_preflight(child, old)
-    registry.mark_dispatch(child)
-    registry.confirm_cleanup(CleanupEvidence(child))
-    result = registry.finish(key, "failed", "session_vetoed", native=old)
+        preflight(registry, child, old)
+    mutation = registry.mark_dispatch(child)
+    probe = registry.request_observation(child, "replacement")
+    registry.record_replacement(mutation, NativeObservation(probe, old), vetoed=True)
+    ending = terminal(registry, child, old)
+    cleanup(registry, child)
+    result = registry.finish(key, "failed", "session_vetoed", native=ending)
     assert result.outcome == "failed"
     assert result.reason == "session_vetoed"
     assert current(registry).generation == gen
     assert Path(old.file_path).exists()
 
     key = admit(registry, kind="new_session", generation=gen, request=3)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         assert plan.restore_path == Path(old.file_path)
-        registry.record_preflight(child, old)
+        preflight(registry, child, old)
         new = observe(plan.directory, plan.cwd)
-    registry.mark_dispatch(child)
+    mutation = registry.mark_dispatch(child)
+    probe = registry.request_observation(child, "replacement")
     with pytest.raises(UnusableTranscript):
-        registry.record_replacement(child, old)
-    registry.record_replacement(child, new)
+        registry.record_replacement(
+            mutation, NativeObservation(probe, old), vetoed=False
+        )
+    registry.record_replacement(mutation, NativeObservation(probe, new), vetoed=False)
     assert current(registry).generation == gen
-    registry.confirm_cleanup(CleanupEvidence(child))
-    result = registry.finish(key, "succeeded", None, native=new)
+    ending = terminal(registry, child, new)
+    cleanup(registry, child)
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.finish(key, "failed", "session_vetoed", native=ending)
+    result = registry.finish(key, "succeeded", None, native=ending)
     assert result.outcome == "succeeded"
     session = current(registry)
     assert session.generation != gen and session.state == "provisional"
@@ -475,18 +519,20 @@ def test_damaged_replacement_never_inspects_old_transcript(
 
     monkeypatch.setattr(implementation, "transcript", prohibit_old)
     key = admit(registry, kind="new_session", generation=gen)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         assert plan.fresh_replacement and plan.restore_path is None
         assert plan.directory != old_path.parent
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     with pytest.raises(Rejected, match="stale_operation"):
         registry.mark_dispatch(child)
     registry.cancel(key)
     with pytest.raises(Rejected, match="recovery_required"):
         registry.finish(key, "cancelled", "cancel_requested")
-    registry.confirm_cleanup(CleanupEvidence(child))
+    cleanup(registry, child)
     assert registry.finish(key, "cancelled", "cancel_requested").outcome == "cancelled"
     assert old_path.read_bytes() == b"synthetic-damaged-evidence"
     assert Path(native.file_path).parent.exists()
@@ -494,13 +540,16 @@ def test_damaged_replacement_never_inspects_old_transcript(
     assert current(registry).generation == gen
 
     key = admit(registry, kind="new_session", generation=gen)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         assert plan.directory != Path(native.file_path).parent
         next_native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, next_native)
-    registry.confirm_cleanup(CleanupEvidence(child))
-    result = registry.finish(key, "succeeded", None, native=next_native)
+        preflight(registry, child, next_native)
+    ending = terminal(registry, child, next_native)
+    cleanup(registry, child)
+    result = registry.finish(key, "succeeded", None, native=ending)
     assert result.result_generation != gen
     assert current(registry).state == "provisional"
 
@@ -532,13 +581,15 @@ def test_recovery_requires_cleanup_and_dispatch_proof(
     native = persist(registry)
     gen = current(registry).generation
     key = admit(registry, generation=gen, request=2)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child):
-        registry.record_preflight(child, native)
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
+        preflight(registry, child, native)
     registry.mark_dispatch(child)
 
     with paths.open() as restarted:
-        restarted.begin_restart()
+        restarted.begin_restart(EXCLUSIVE)
         (op,) = restarted.recovery_operations()
         assert op.dispatched and op.child == child
         assert restarted.status(1).recovery_reason == "cleanup_unverified"
@@ -548,15 +599,15 @@ def test_recovery_requires_cleanup_and_dispatch_proof(
         with pytest.raises(Rejected, match="recovery_required"):
             admit(restarted, kind="new_session", generation=gen)
         with pytest.raises(Rejected, match="stale_operation"):
-            restarted.confirm_cleanup(
-                CleanupEvidence(replace(child, generation=str(uuid4())))
-            )
-        restarted.confirm_cleanup(CleanupEvidence(child))
+            cleanup(restarted, replace(child, instance_id=str(uuid4())))
+        cleanup(restarted, child)
         assert restarted.reconcile(key) == result
         assert restarted.status(1).recovery_reason == "interrupted_reconciling"
-        restarted.reconcile(key, UnaffectedSessionEvidence(key, str(uuid4())))
+        restarted.reconcile(
+            key, Receipt("unaffected", replace(child, session_generation=str(uuid4())))
+        )
         assert restarted.status(1).recovery_reason == "interrupted_reconciling"
-        assert restarted.reconcile(key, UnaffectedSessionEvidence(key, gen)) == result
+        assert restarted.reconcile(key, Receipt("unaffected", child)) == result
         assert restarted.status(1).recovery_reason is None
         assert restarted.recovery_operations() == ()
         assert current(restarted).generation == gen
@@ -570,7 +621,7 @@ def test_restart_reconciles_unused_admission_and_keeps_provisional(
 ) -> None:
     key = admit(registry)
     gen = current(registry).generation
-    registry.begin_restart()
+    registry.begin_restart(EXCLUSIVE)
     result = registry.reconcile(key)
     assert result.outcome == "interrupted"
     assert result.reason == "adapter_restart"
@@ -581,16 +632,17 @@ def test_restart_reconciles_unused_admission_and_keeps_provisional(
 
 def test_native_session_mismatch_is_not_a_success(registry: SessionRegistry) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     registry.mark_dispatch(child)
     Path(native.file_path).write_bytes(synthetic_transcript(native))
-    registry.confirm_cleanup(CleanupEvidence(child))
-    result = registry.finish(
-        key, "succeeded", None, native=replace(native, pi_id=str(uuid4()))
-    )
+    ending = terminal(registry, child, replace(native, pi_id=str(uuid4())))
+    cleanup(registry, child)
+    result = registry.finish(key, "succeeded", None, native=ending)
     assert result.outcome == "uncertain" and result.reason == "completion_unverified"
     assert current(registry).state == "recovery_required"
 
@@ -599,17 +651,19 @@ def test_cancellation_blocks_native_dispatch_and_terminal_success(
     registry: SessionRegistry,
 ) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     registry.cancel(key)
     registry.cancel(key)
     with pytest.raises(Rejected, match="recovery_required"):
         registry.mark_dispatch(child)
-    registry.confirm_cleanup(CleanupEvidence(child))
+    cleanup(registry, child)
     with pytest.raises(Rejected, match="stale_operation"):
-        registry.finish(key, "succeeded", None, native=native)
+        registry.finish(key, "succeeded", None)
     assert registry.finish(key, "cancelled", "cancel_requested").outcome == "cancelled"
 
 
@@ -617,18 +671,19 @@ def test_known_preflight_rejection_can_preserve_unused_session(
     registry: SessionRegistry,
 ) -> None:
     key = admit(registry)
-    child = registry.begin_child(key)
-    gen = current(registry).generation
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        started(registry, child)
         native = observe(plan.directory, plan.cwd)
-        registry.record_preflight(child, native)
+        preflight(registry, child, native)
     registry.mark_dispatch(child)
-    registry.confirm_cleanup(CleanupEvidence(child))
+    cleanup(registry, child)
     result = registry.finish(
         key,
         "failed",
         "preflight_rejected",
-        unaffected=UnaffectedSessionEvidence(key, gen),
+        unaffected=Receipt("unaffected", child),
     )
     assert result.outcome == "failed" and current(registry).state == "provisional"
     assert registry.status(1).recovery_reason is None
@@ -667,13 +722,13 @@ def test_replacement_does_not_adopt_files_found_after_allocation(
     registry: SessionRegistry,
 ) -> None:
     key = admit(registry, kind="new_session")
-    child = registry.begin_child(key)
-    with registry.launch_plan(child) as plan:
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
         orphan = plan.directory / "orphan.jsonl"
     orphan.write_bytes(b"synthetic evidence")
-    with pytest.raises(UnsafeStorage, match="not empty"):
-        with registry.launch_plan(child):
-            pytest.fail("unverified directory used for replacement")
+    with pytest.raises(Rejected, match="stale_operation"):
+        with registry.launch_plan(claim):
+            pytest.fail("one-shot claim was consumed again")
     assert orphan.read_bytes() == b"synthetic evidence"
 
 
@@ -698,3 +753,280 @@ def test_failed_registry_initialization_preserves_evidence(
         assert conn.execute("SELECT name FROM sqlite_schema").fetchall() == []
     with pytest.raises(RegistryError, match="uninitialized"):
         paths.open()
+
+
+def test_possible_launch_requires_independent_containment_evidence(
+    paths: Paths,
+    registry: SessionRegistry,
+) -> None:
+    key = admit(registry)
+    claim = registry.begin_child(key)
+    with registry.launch_plan(claim) as plan:
+        child = plan.child
+        with pytest.raises(Rejected, match="stale_operation"):
+            with registry.launch_plan(claim):
+                pytest.fail("the launch claim authorized a second child")
+        with pytest.raises(Rejected, match="recovery_required"):
+            registry.confirm_cleanup(child, claim)
+    # A crash can occur before any OS process identity is reported.
+    with paths.open() as restart:
+        with pytest.raises(Rejected, match="recovery_required"):
+            restart.begin_restart(claim)
+        restart.begin_restart(EXCLUSIVE)
+        (work,) = restart.recovery_operations()
+        assert work.child == child
+        assert restart.reconcile(key).reason == "cleanup_unverified"
+        with pytest.raises(Rejected, match="recovery_required"):
+            admit(restart, generation=current(restart).generation)
+        cleanup(restart, child)
+        with pytest.raises(Rejected, match="stale_operation"):
+            cleanup(restart, child)
+        restart.reconcile(key)
+        assert not restart.recovery_operations()
+
+
+def test_stale_native_evidence_cannot_be_used_for_a_new_child(
+    registry: SessionRegistry,
+) -> None:
+    old = persist(registry)
+    gen = current(registry).generation
+    key = admit(registry, generation=gen, request=2)
+    with registry.launch_plan(registry.begin_child(key)) as plan:
+        first = plan.child
+        started(registry, first)
+        earlier = NativeObservation(
+            registry.request_observation(first, "preflight"), old
+        )
+        registry.record_preflight(earlier)
+        with pytest.raises(Rejected):
+            registry.record_preflight(earlier)
+    cleanup(registry, first)
+    registry.finish(key, "failed", "preflight_rejected")
+
+    later = admit(registry, generation=gen, request=3)
+    with registry.launch_plan(registry.begin_child(later)) as plan:
+        current_child = plan.child
+        started(registry, current_child)
+        request = registry.request_observation(current_child, "preflight")
+        with pytest.raises(Rejected, match="stale_operation"):
+            registry.record_preflight(earlier)
+        with pytest.raises(Rejected, match="stale_operation"):
+            registry.record_preflight(
+                NativeObservation(
+                    replace(request, request_id=earlier.request.request_id), old
+                )
+            )
+        with pytest.raises(Rejected, match="recovery_required"):
+            registry.confirm_cleanup(current_child, Receipt("cleaned", first))
+        registry.record_preflight(NativeObservation(request, old))
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "same-inode", "same-bytes-new-inode", "missing"]
+)
+def test_restart_checks_persisted_baseline_after_possible_startup(
+    registry: SessionRegistry,
+    paths: Paths,
+    change: str,
+) -> None:
+    native = persist(registry)
+    file = Path(native.file_path)
+    key = admit(registry, generation=current(registry).generation, request=2)
+    with registry.launch_plan(registry.begin_child(key)) as plan:
+        child = plan.child
+        with closing(sqlite3.connect(paths.database)) as conn:
+            row = conn.execute(
+                "SELECT baseline, instance_id FROM operations"
+            ).fetchone()
+            assert hashlib.sha256(file.read_bytes()).hexdigest() in row[0]
+            assert SYNTHETIC_TEXT not in row[0] and row[1] == child.instance_id
+    if change == "same-inode":
+        old = file.stat()
+        file.write_bytes(file.read_bytes().replace(b"synthetic", b"SYNTHETIC"))
+        os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+        assert old.st_ino == file.stat().st_ino and old.st_size == file.stat().st_size
+    elif change == "same-bytes-new-inode":
+        old_file = file.rename(file.with_suffix(".saved"))
+        file.write_bytes(old_file.read_bytes())
+    elif change == "missing":
+        file.rename(file.with_suffix(".saved"))
+
+    with paths.open() as restart:
+        restart.begin_restart(EXCLUSIVE)
+        assert restart.reconcile(key).reason == "cleanup_unverified"
+        cleanup(restart, child)
+        restart.reconcile(key)
+        if change == "none":
+            assert restart.status(1).recovery_reason is None
+            assert not restart.recovery_operations()
+        else:
+            assert restart.status(1).recovery_reason == "interrupted_reconciling"
+            with pytest.raises(Rejected, match="recovery_required"):
+                admit(restart, generation=current(restart).generation)
+
+
+@pytest.mark.parametrize("when", ["before-launch", "after-launch"])
+def test_unbound_provisional_orphan_remains_evidence(
+    registry: SessionRegistry,
+    paths: Paths,
+    when: str,
+) -> None:
+    key = admit(registry)
+    claim = registry.begin_child(key)
+    if when == "before-launch":
+        (folder,) = paths.root.glob("*/*")
+        orphan = folder / "unbound.jsonl"
+        orphan.write_bytes(b'{"type":')
+        with pytest.raises(UnusableTranscript, match="unexpected"):
+            with registry.launch_plan(claim):
+                pytest.fail("unbound files were accepted as a baseline")
+        assert registry.status(1).active is not None
+    else:
+        with registry.launch_plan(claim) as plan:
+            child = plan.child
+            orphan = plan.directory / "unbound.jsonl"
+        orphan.write_bytes(b'{"type":')
+        with paths.open() as restart:
+            restart.begin_restart(EXCLUSIVE)
+            cleanup(restart, child)
+            assert restart.reconcile(key).outcome == "uncertain"
+            assert restart.status(1).recovery_reason == "interrupted_reconciling"
+    assert orphan.read_bytes() == b'{"type":'
+
+
+def test_provisional_replacement_veto_preserves_original_association(
+    registry: SessionRegistry,
+) -> None:
+    first = admit(registry, kind="new_session")
+    with registry.launch_plan(registry.begin_child(first)) as plan:
+        child = plan.child
+        started(registry, child)
+        native = observe(plan.directory, plan.cwd)
+        preflight(registry, child, native)
+    final = terminal(registry, child, native)
+    cleanup(registry, child)
+    registry.finish(first, "succeeded", None, native=final)
+    original = current(registry)
+
+    key = admit(registry, kind="new_session", generation=original.generation, request=2)
+    with registry.launch_plan(registry.begin_child(key)) as plan:
+        child = plan.child
+        started(registry, child)
+        assert plan.restore_path is None and not plan.fresh_replacement
+        transient = observe(plan.directory, plan.cwd)
+        preflight(registry, child, transient)
+    mutation = registry.mark_dispatch(child)
+    probe = registry.request_observation(child, "replacement")
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.record_replacement(
+            mutation, NativeObservation(mutation, transient), vetoed=True
+        )
+    with pytest.raises(UnusableTranscript, match="veto contradicted"):
+        registry.record_replacement(
+            mutation, NativeObservation(probe, native), vetoed=True
+        )
+    registry.record_replacement(
+        mutation, NativeObservation(probe, transient), vetoed=True
+    )
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.record_replacement(
+            mutation, NativeObservation(probe, transient), vetoed=True
+        )
+    final = terminal(registry, child, transient)
+    cleanup(registry, child)
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.finish(key, "succeeded", None, native=final)
+    assert (
+        registry.finish(key, "failed", "session_vetoed", native=final).reason
+        == "session_vetoed"
+    )
+    assert current(registry) == original
+    assert registry.status(1).recovery_reason is None
+
+
+def test_process_exit_requires_a_supervisor_confirmed_launch(
+    registry: SessionRegistry,
+) -> None:
+    key = admit(registry)
+    registry.begin_child(key)
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.finish(key, "interrupted", "process_exit")
+    assert registry.status(1).active is not None
+
+
+@pytest.mark.parametrize("where", ["active", "terminal"])
+def test_operation_id_collision_preserves_existing_fence(
+    registry: SessionRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+) -> None:
+    from uuid import UUID
+
+    import pitgw.sessions.registry as implementation
+
+    persist(registry, 1)
+    persist(registry, 2)
+    stale = admit(registry, generation=current(registry).generation, request=2)
+    if where == "terminal":
+        registry.finish(stale, "failed", "startup_failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(implementation, "uuid4", lambda: UUID(stale.operation_id))
+        with pytest.raises(RegistryError, match="identifier already exists"):
+            admit(registry, 2, generation=current(registry, 2).generation, request=3)
+        if where == "terminal":
+            with pytest.raises(RegistryError, match="identifier already exists"):
+                admit(registry, generation=current(registry).generation, request=4)
+    if where == "active":
+        registry.finish(stale, "failed", "startup_failed")
+    fresh = admit(registry, generation=current(registry).generation, request=5)
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.cancel(stale)
+    with pytest.raises(Rejected, match="stale_operation"):
+        registry.finish(stale, "failed", "startup_failed")
+    active = registry.status(1).active
+    assert active is not None and active.key == fresh
+
+
+def test_supervisor_verifier_can_keep_a_live_scope_blocked(paths: Paths) -> None:
+    from pitgw.sessions.models import ChildInstance
+    from tests.fixtures.session_evidence import SyntheticEvidence
+
+    class LiveScope(SyntheticEvidence):
+        live = True
+
+        def containment_clean(self, child: ChildInstance, receipt: object) -> bool:
+            return not self.live and super().containment_clean(child, receipt)
+
+    supervisor = LiveScope()
+    with SessionRegistry(
+        str(paths.database), str(paths.root), str(paths.cwd), supervisor=supervisor
+    ) as registry:
+        key = admit(registry)
+        with registry.launch_plan(registry.begin_child(key)) as plan:
+            child = plan.child
+            started(registry, child)
+        registry.cancel(key)
+        with pytest.raises(Rejected, match="recovery_required"):
+            cleanup(registry, child)
+        with pytest.raises(Rejected, match="recovery_required"):
+            registry.finish(key, "cancelled", "cancel_requested")
+        with pytest.raises(Rejected, match="busy"):
+            admit(registry, generation=current(registry).generation)
+        supervisor.live = False
+        cleanup(registry, child)
+        assert (
+            registry.finish(key, "cancelled", "cancel_requested").outcome == "cancelled"
+        )
+
+
+def test_launch_requires_a_supervisor_evidence_boundary(paths: Paths) -> None:
+    with SessionRegistry(
+        str(paths.database), str(paths.root), str(paths.cwd)
+    ) as registry:
+        key = admit(registry)
+        claim = registry.begin_child(key)
+        with pytest.raises(Rejected, match="recovery_required"):
+            with registry.launch_plan(claim):
+                pytest.fail("launch was authorized without an evidence verifier")
+        active = registry.status(1).active
+        assert active is not None and active.child is None

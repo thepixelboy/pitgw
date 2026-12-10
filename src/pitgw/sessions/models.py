@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from pitgw.protocol.schema import Outcome, OutcomeReason, RecoveryReason, SessionState
 
@@ -46,25 +46,39 @@ class OperationKey:
 
 @dataclass(frozen=True)
 class ChildIntent:
-    """Write-ahead launch token. Its existence never proves a child started."""
+    """Unconsumed claim. Only a committed launch plan authorizes execution."""
 
     operation: OperationKey
     generation: str
 
 
 @dataclass(frozen=True)
-class CleanupEvidence:
-    """Attestation from the trusted process supervisor for this exact child."""
+class ChildInstance:
+    """One incarnation inside a preassigned, durably discoverable containment scope."""
 
-    child: ChildIntent
+    operation: OperationKey
+    session_generation: str
+    containment_id: str
+    instance_id: str
 
 
 @dataclass(frozen=True)
-class UnaffectedSessionEvidence:
-    """Trusted reconciliation of a specific interrupted operation and old generation."""
+class NativeRequest:
+    child: ChildInstance
+    request_id: str
+    phase: Literal["preflight", "dispatch", "replacement", "terminal"]
 
-    operation: OperationKey
-    generation: str | None
+
+class SupervisorEvidence(Protocol):
+    """Verify deployment evidence on behalf of this trusted in-process boundary."""
+
+    def owns_adapter(self, receipt: object) -> bool: ...
+
+    def child_started(self, child: ChildInstance, receipt: object) -> bool: ...
+
+    def containment_clean(self, child: ChildInstance, receipt: object) -> bool: ...
+
+    def session_unaffected(self, child: ChildInstance, receipt: object) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -77,11 +91,18 @@ class NativeSession:
 
 
 @dataclass(frozen=True)
+class NativeObservation:
+    request: NativeRequest
+    session: NativeSession
+
+
+@dataclass(frozen=True)
 class LaunchPlan:
     directory: Path
     cwd: Path
     restore_path: Path | None
     fresh_replacement: bool
+    child: ChildInstance
 
 
 @dataclass(frozen=True)
@@ -98,7 +119,7 @@ class Operation:
     kind: OperationKind
     origin_connection_id: str
     origin_id: int
-    child: ChildIntent | None
+    child: ChildInstance | None
     dispatched: bool
     cancelled: bool
     recovering: bool
