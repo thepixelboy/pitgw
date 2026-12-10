@@ -9,8 +9,10 @@ require an explicitly provisioned delegation and a qualified execution
 profile. Refuse native work when the required guarantees are unavailable.
 
 The containment design was researched against `76238a2` and reviewed at
-`5a5be7b`. The launch component and control-plane profile below still
-require approval. This research did not run Pi, Linux containment tests
+`5a5be7b`. The C11 extension, Stable ABI and Setuptools direction from
+`cc01009` are approved in principle. Mandatory SELinux was declined.
+The recommended enforcement profile below requires approval.
+This research did not run Pi, Linux containment tests
 or systemd operations, or change host configuration. The baseline has
 no `docs/deployment.md`.
 Deployment requirements were taken from the [architecture](architecture.md#13-deployment),
@@ -93,17 +95,11 @@ can give Pi the adapter's migration authority within the subtree. At
 minimum a qualified execution environment must prevent the payload and
 its descendants from controlling the management subtree, accessing an
 alternate writable cgroup view, or obtaining migration through an
-external manager. The proposed reference uses an [enforcing SELinux policy](#control-plane-separation-recommendation).
-A private mount view with cgroup controls masked or read-only can add
-defense in depth. A cgroup namespace by itself changes visibility.
-`nsdelegate` adds kernel delegation rules only when configured by the
-host. Mount namespace setup also needs authority in its owning user
-namespace. A deployment-provisioned view or an allowed, qualified user
-namespace is required if the adapter cannot establish that view under
-its normal identity. Keep the supervisor's delegated view writable,
-with management mounts and descriptors confined to it. Verify the
-reference profile with the actual UID, provider paths and launch restrictions before
-qualifying any direct or LXC deployment. The existing
+external manager. The [deployment enforcement recommendation](#control-plane-separation-recommendation)
+defines the required outcomes and proposes qualifying AppArmor first.
+Keep the supervisor's delegated view writable, with management mounts
+and descriptors confined to it. Verify the effective profile with the
+actual UID, provider paths and launch restrictions. The existing
 `ProtectControlGroups=true` example cannot be applied unchanged to
 the cgroup supervisor if it makes the management subtree read-only.
 The gateway can retain its separate protection. [Kernel delegation][delegation]
@@ -129,9 +125,9 @@ from creation. The current supported Python `subprocess` interface
 does not expose these placement flags. Keep the child-side path to
 fixed descriptor, environment and exec setup, with no Python
 interpreter callbacks after clone and before exec. Avoid
-`preexec_fn` in this threaded application. This adds a native build
-and release surface for approval, with no new Python dependency.
-Package and audit it explicitly if approved. [clone(2)][clone]
+`preexec_fn` in this threaded application. The approved-in-principle
+native build adds a release audit without a Python runtime dependency.
+[clone(2)][clone]
 · [Python subprocess][py-subprocess]
 
 A tested gated bootstrap using an existing runtime could be proposed
@@ -248,8 +244,7 @@ exclusive ownership and capacity accounting can be re-established.
   to qualification, finite task budget, optional systemd, restart
   identity, cleanup ordering, reaping and quarantine are approved.
   Direct and unprivileged LXC deployments remain capability-dependent.
-- **Pending choices.** Approve the [C extension and packaging change](#native-launch-component-recommendation)
-  and the [mandatory deployment policy](#control-plane-separation-recommendation).
+- **Pending choice.** Approve the [deployment enforcement contract and first profile](#control-plane-separation-recommendation).
   Using an external owner to preserve wait status after adapter death
   would change the approved architecture. Automatic recovery across a
   replaced hierarchy still requires durable manager or host evidence
@@ -344,105 +339,143 @@ binary and a qualified running deployment are separate gates.
 
 ## Control-plane separation recommendation
 
-**Use administrator-installed, enforcing SELinux type enforcement for
-the reference deployment.** Retain one dedicated Unix UID for the
-adapter and Pi, with distinct mandatory supervisor and workload
-domains. The gateway retains its separate UID and IPC authentication.
-Root or a host administrator is needed to install policy, label assets
-and provision delegation. Routine adapter and Pi execution uses the
-ordinary configured UID with no ambient capabilities, setuid helper,
-privileged broker, or runtime policy changes. Keep the policy, entry
-point, launcher, installed adapter code, and supervisor startup inputs
-outside the workload's write authority. The reference profile does not
-require the adapter to create user or mount namespaces. [Linux LSM guide][lsm]
-· [SELinux custom policies][selinux-guide]
+**Keep one delegated cgroups v2 backend and qualify AppArmor first.**
+Retain the shared adapter/Pi UID and separate gateway UID. Use a
+host-installed enforcing workload profile with a fixed, workload-only
+launch guard described below. Keep systemd as the preferred way to
+provision the stable delegation on Debian and Ubuntu. Direct execution
+uses the same supervisor and policy with an administrator-provisioned
+anchor. Treat SELinux as an optional deployment profile after separate
+qualification. Implement one reference profile at a time and keep
+profile installation out of Python packaging. Debian and Ubuntu already
+document AppArmor as enabled by default on typical hosts. That gives the
+reference a practical starting point. The PiTGW profile still needs to
+be installed, enforced and tested. [Debian AppArmor guide][debian-apparmor]
+· [Ubuntu privilege restrictions][ubuntu-mac] · [systemd delegation][sd-delegate]
 
-| Approach | Fit with the approved registry and deployment contract |
-| --- | --- |
-| Private mount namespace | A read-only or masked cgroup view limits access through that view. It does not by itself control other views, peer process access, inherited fds or local service requests. Mount setup also needs authority in the owning user namespace and may be limited by host or LXC policy. Use as optional hardening after the enforcement boundary qualifies. [Mount namespaces][mount-namespaces] · [User namespaces][user-namespaces] · [setns(2)][setns] |
-| SELinux type enforcement | The kernel checks the subject domain and object labels in addition to Unix permissions. Domains can differ with the same UID. Grant supervisor access to the delegated controls and deny workload management access across aliases. The effective policy, labels, transitions and indirect paths need qualification. Selected. [SELinux custom policies][selinux-guide] · [SELinux permissions][selinux-permissions] |
-| Other mandatory controls | A separately reviewed AppArmor profile could be viable, with its own path, mount, process and IPC verification. It is not interchangeable with SELinux policy. Landlock alone at the Linux 5.14 floor does not provide the required filesystem, process and IPC mediation as a complete profile. [Linux LSM guide][lsm] · [Landlock kernel documentation][landlock] |
-| Different Unix UIDs | Can separate cgroup DAC authority, but an unprivileged adapter cannot switch to an arbitrary Pi UID. Existing private directories and transcript checks require adapter ownership. A split needs an approved launcher/identity model and a new session ownership and credential-sharing contract. Do not loosen permissions to make it work. [setuid(2)][setuid] · [Registry filesystem checks](../src/pitgw/sessions/files.py) · [Registry security model](session-registry.md) |
+### Required security properties
 
-**Enforced transition.** Start the adapter in the supervisor domain.
-The gated native child runs only fixed trusted setup code in that
-domain. Its first exec uses a deployment-controlled, immutably installed
-ELF entry point with a dedicated label. The policy requires a transition
-to the workload domain and denies execution of that entry in the
-supervisor domain (`execute_no_trans`). A wrapper for a Node-based Pi
-installation can invoke the fixed Pi runtime and script after entry
-into the workload domain, preserving the argv contract, stdio and
-direct-child identity. The deployment owns that entry point and any
-wrapper. A generic script or service label alone is insufficient.
-Qualify the actual transition with `no_new_privs` and `nosuid` settings.
-Where required, permit the specific transition under the SELinux
-`nnp_nosuid_transition` policy capability and applicable permissions.
-Do not disable hardening to force a transition. [SELinux permissions][selinux-permissions]
-· [SELinux transition rules][selinux-transitions] · [Kernel no-new-privileges documentation][nnp]
-· [Pi execution settings](configuration.md#52-pi-execution-settings)
+- Only the trusted supervisor and deployment authority can create,
+  populate, migrate into or out of, and remove operation scopes, or
+  change their limits. Workload code and descendants cannot acquire
+  that authority through a different filesystem view, descriptor,
+  peer process, profile transition, or local manager. Prevent delegated
+  execution outside the scope through reachable local services. Remote
+  work already accepted by providers remains outside the cleanup proof.
+- Enforce separation before the first workload instruction and through
+  descendant exec, cancellation and restart. Keep adapter binaries,
+  configuration, durable scope metadata, database and auxiliary files,
+  locks and management IPC outside workload authority. Only the
+  intended child pipe ends cross the launch boundary. Keep the existing
+  filesystem checks, exact transcript paths and credential boundaries.
+  Pi and the adapter still need access to adapter-owned transcripts.
+  This is control-plane isolation within the trusted-user MVP.
+- Preserve every approved lifecycle invariant. In particular, keep
+  one-shot, atomic placement and direct-child pidfd/reaping semantics,
+  the stable per-operation scope across adapter death, and verified
+  emptiness before releasing capacity. A current policy check cannot
+  certify past enforcement. Keep uncertain scopes quarantined.
 
-**Authority and storage.** Give the supervisor the narrowly delegated
-cgroup authority and applicable access to signal and inspect its child.
-Deny the workload and its descendants cgroup writes, migration and
-management operations, authorization to enter the supervisor domain,
-and interference with the adapter or other management processes.
-Qualify object labels across actual mounts. Cover access to management
-fds, process inspection or injection, privileged local manager IPC,
-and brokered process creation. Permit only intentional child pipes and
-required profile resources. Keep adapter registry and auxiliary files,
-scope bindings, locks, IPC runtime paths and credentials in protected
-locations distinct from writable Pi session and profile storage. Give
-both domains the needed rights over the same adapter-owned transcripts
-and private directories, preserving the existing UID, mode and exact
-path checks. Verify labels on newly created and restored files. No
-per-user OS isolation is implied. Provider credentials remain scoped to
-Pi. Gateway credentials must stay inaccessible. An unconfined service
-sharing that UID, an exposed manager, or untrusted policy changes
-invalidate the deployment assumptions. [Kernel delegation][delegation]
-· [SELinux custom policies][selinux-guide] · [SELinux permissions][selinux-permissions]
+These are deployment acceptance properties. Kernel features and
+distributions provide different ways to enforce them. Local UID
+matching, policy names, namespace presence, or a successful kill do
+not establish them by themselves. [Kernel delegation][delegation]
 · [PiTGW isolation limits](security.md#131-isolation-limitations)
+· [Session registry contract](session-registry.md#phase-2c-supervisor-contract)
 
-| Deployment | Proposed qualification boundary |
+### Comparison and cost
+
+| Candidate | Documented controls and limits | Installation, maintenance and packaging |
+| --- | --- | --- |
+| AppArmor plus a narrow workload guard | AppArmor mediates paths and supports exec, mount, signal, ptrace and IPC policy with feature coverage dependent on the kernel and parser. Use a strict transition and a positive list of writable paths and needed endpoints. Qualify pathname aliases, namespace restrictions and syscall paths. [AppArmor policy reference][aa-profile] · [Ubuntu AppArmor documentation][ubuntu-aa] | Fits Debian and Ubuntu's normal host security model. An administrator installs and maintains a path-specific profile and delegation. One scope backend, one wheel set and no new service. Proxmox LXC needs verification of the full host/guest profile stack and permitted syscalls. |
+| SELinux type enforcement | Enforcing domains distinguish same-UID subjects. Object labels can protect controls across mount aliases. Preserve filesystem checks and require a transition before workload code. Validate actual labels, IPC and the `no_new_privs` and `nosuid` transition behavior. [Linux LSM guide][lsm] · [SELinux permissions][selinux-permissions] · [SELinux transition rules][selinux-transitions] | Suitable for a host already running SELinux and for a separately qualified container stack. Needs a policy module, labeling and a maintenance matrix of its own. Requiring it would displace the normal Debian or Ubuntu AppArmor setup and exclude typical AppArmor-based Proxmox hosts. The C extension and wheels can be shared. [SELinux policy guide][selinux-guide] · [Proxmox container guide][pve-pct] |
+| Separate supervisor and workload UIDs | DAC can keep an appropriately scoped delegation and supervisor files outside workload authority. An ordinary adapter cannot assume an arbitrary second UID. Cross-UID signalling, an authorized launcher, and exact transcript access would need redesign. [setuid(2)][setuid] · [kill(2)][kill] · [Registry filesystem checks](../src/pitgw/sessions/files.py) | Adds a service identity and credential/ownership provisioning, plus a trusted manager or narrowly privileged launcher at runtime. Requires revising the registry's private directory, transcript owner and replacement contracts. Two mapped UIDs in LXC are possible but do not grant identity-switch or cgroup authority on the host. Higher engineering cost on all three platforms. [LXC configuration manual][lxc-config] |
+| Qualified namespaces | A private mount view can remove cgroup access in that view. A cgroup namespace limits visibility and can participate in delegation enforcement with host `nsdelegate`. Neither addresses all inherited descriptors, peer process access or brokered work. A standalone namespace profile needs closed mount/namespace authority, process and IPC isolation, and restart attribution. A PID namespace's init exit kills its members, but this alone does not provide the registry's durable containment identity. [Kernel delegation][delegation] · [Mount namespaces][mount-namespaces] · [User namespaces][user-namespaces] · [setns(2)][setns] · [PID namespaces][pid-namespaces] | Useful as supplemental host hardening. Making it the primary boundary adds namespace setup, capability mapping, filesystem view maintenance and testing under Debian, Ubuntu and LXC restrictions. Defer a namespace launcher and avoid a new sandbox dependency. Landlock alone at the minimum kernel does not cover the whole authority contract. [Kernel Landlock documentation][landlock] |
+| systemd owns each operation | A transient service can create the process in a manager-owned cgroup with a task limit and cgroup-wide stop. A transient scope manages externally started processes and cannot by itself close the pre-attachment window. A service moves parentage and reaping to the manager. Protect manager IPC from the workload, especially for a shared-UID user manager. [systemd service][sd-service] · [systemd scope][sd-scope] · [systemd manager authorization][sd-bus] | Common on Debian and Ubuntu, with conditional inner-manager support in LXC. If adopted as the sole backend, it might avoid the native launch extension, but adds manager authorization, pipe transport, durable unit identity and recovery across interrupted requests and unit collection. Mandating it would change the approved direct-child contract and exclude non-systemd operation. Service-wide delegation can stay optional without those costs. |
+
+### First reference profile
+
+Use a dedicated service UID with no unconfined sibling services or
+login use. An administrator provisions the delegation, reviewed
+AppArmor policy and protected entry point. Give the adapter access
+to the delegated controls and expected pidfd and wait operations.
+Require the workload profile to block cgroup management, interference
+with the adapter and gated sibling children, profile escape, and
+indirect access to management services. Keep registry and runtime paths apart
+from Pi-writable transcript, working and profile paths. Verify the
+policy against the actual mount layout and required local sockets and
+tools. The gateway's separate identity and peer authentication still
+apply. This profile needs no privilege-switch helper, service-manager
+calls during operation, or user or mount namespace setup by PiTGW.
+[AppArmor policy reference][aa-profile] · [Pi execution settings](configuration.md#52-pi-execution-settings)
+
+**Pair path mediation with a small launch guard.** Kernel source shows
+atomic cgroup placement makes inode permission checks, while the
+reviewed AppArmor hook table uses file and path mediation and has no
+general inode-permission hook. This is a source-derived reason to
+require independent protection for fd-based placement. The proposed
+guard denies `clone3` in the contained workload and its descendants
+after the supervisor has used it for initial placement. For the first
+profile, also prevent namespace creation and joining in the workload
+with the same fixed guard. A classic seccomp filter cannot inspect the
+pointed-to `clone3` arguments, so use an ABI-checked filter with no
+per-deployment filter language. Keep ordinary thread and subprocess
+creation inside the scope. Tools that require their own namespaces
+need a separately qualified profile. Some glibc paths fall back when
+`clone3` returns `ENOSYS`. Demonstrate normal Node and Pi tool behavior on the
+target libc before qualification. The existing native child can apply
+the guard unprivileged before workload exec, with no libseccomp runtime
+dependency. A filter installation error exits the gated child before
+workload exec. [Kernel cgroup placement source][cg-placement-source]
+· [AppArmor kernel hooks][aa-hooks] · [Kernel seccomp documentation][seccomp]
+· [glibc clone fallback][glibc-clone]
+
+**Preserve the host confinement at exec.** Use a required transition
+or stack the workload profile on the existing confinement at the
+trusted ELF exec boundary. Prefer stacking when an outer profile must
+remain in effect. AppArmor documents profile stacking, and reviewed
+kernel source applies a confinement-subset check under
+`no_new_privs`. Verify the specific descriptor-based exec, profile
+composition and filter installation sequence on the target kernel.
+Require a kernel-observed expected profile for the concrete child and
+a policy that fails the exec if the required confinement cannot attach.
+Do not rely on an observation after allowing unconfined workload code
+to run. SELinux deployments can meet the same contract with an enforcing
+domain transition and a separately verified cgroup and IPC policy.
+[AppArmor stacking manual][aa-stack] · [AppArmor exec transition source][aa-exec-source]
+· [Kernel no-new-privileges documentation][nnp] · [SELinux transition rules][selinux-transitions]
+
+### Deployment and evidence gates
+
+| Target | Qualification needed |
 | --- | --- |
-| Systemd | Provision the stable delegation and enter the supervisor domain through the approved unit or launcher. Verify actual enforcement even when `SELinuxContext=` is configured. Keep the supervisor's delegated subtree writable and its capability set unprivileged. The child's mandatory transition remains the same. [systemd execution controls][sd-exec] · [systemd delegation][sd-delegate] |
-| Without systemd | A trusted, administrator-provisioned launcher or init enters the same supervisor domain and delegated anchor. Normal operation needs no service manager or privileged request. An ordinary shell with no configured transition and delegation cannot qualify. [Kernel delegation][delegation] · [SELinux custom policies][selinux-guide] |
-| Unprivileged LXC | Requires host SELinux enforcement, policy and labels valid in the container, compatible LXC confinement and UID mapping, and permitted delegation, launch and wait operations. LXC's context setting alone does not establish the inner transition or cgroup authority. Qualify an actual host-managed profile before claiming support. Keep the container unprivileged and its security profiles enforced. When the necessary kernel interfaces cannot be permitted within a qualified policy, refuse the deployment. [LXC configuration manual][lxc-config] · [Linux LSM guide][lsm] |
+| Debian and Ubuntu host | Qualify one documented AppArmor profile and the fixed launch guard first. Exercise the exact kernel and AppArmor feature set, installed Node/Pi entry, directories and selected tools. Verify both systemd-provisioned and direct anchors before claiming both deployment paths. The supervisor needs a writable delegated subtree and the workload needs the enforced restrictions under either launcher. [Debian AppArmor guide][debian-apparmor] · [Ubuntu AppArmor documentation][ubuntu-aa] · [systemd execution controls][sd-exec] |
+| Unprivileged Proxmox LXC | Treat the host and guest as one qualification target. Verify mapped UID ownership, a writable and stable delegated v2 subtree with `pids` and `cgroup.kill`, permitted adapter syscalls, inherited child filter support, and workload profile enforcement while preserving the outer AppArmor and seccomp policies. Validate adapter restart and treat container restart, migration, or a replaced scope anchor as separate evidence cases. The stock container profile and a visible v2 mount do not establish workload/supervisor separation. A nesting setting alone is insufficient. If a target cannot qualify while unprivileged and confined, use a qualified VM or host deployment. [Proxmox container guide][pve-pct] · [LXC configuration manual][lxc-config] |
 
-**Fail closed.** Qualify the loaded policy and enforcing domains, the
-entry and executable chain, the cgroup anchor, and the actual
-namespace, seccomp and permission set before enabling real work. Use a
-trusted synthetic probe through the same gate and entry point. Check
-kernel-observed domain and membership tied to the concrete child,
-without trusting a workload-reported label. Include positive controls
-for adapter management and transcript restore, and negative controls
-for workload management operations, including atomic placement outside
-its own scope, indirect manager access, and access through alternate
-visible paths. Use a disposable scope and require evidence the denial
-exercise reached the intended policy boundary. The kernel applies
-cgroup attachment restrictions to atomic placement. Qualify effective
-policy under the deployed kernel. Require requalification after
-policy, label, runtime or deployment changes. Bind restart evidence to
-the qualified deployment profile in effect for the original scope. A
-probe after restart only tests the current profile. A disabled or
-permissive policy, missing transition, unavailable evidence, or failed check blocks
-native admissions. If enforcement may have been lost during an active
-or unreconciled operation, terminate the verified scope when possible
-and preserve quarantine unless containment can still be established.
-An empty leaf alone cannot repair a gap in enforcement. Static
-configuration inspection remains available without executing anything.
-These are planned checks. No systemd, direct or LXC profile has been
-empirically qualified in this phase. [Linux process security attributes][proc-attr]
-· [SELinux enforcing modes and policies][selinux-guide] · [Atomic placement rules][clone]
+Require restart-compatible evidence of the deployment policy revision
+bound to each armed scope. The proposed installation contract keeps the
+policy fixed while scopes are outstanding, including during adapter
+restarts. Confirm cleanup before planned changes. Requalify after
+changes to policy, executable, kernel, namespace or launcher.
+Stop native admissions when enforcement is absent, unverified or
+contradictory. A current canary cannot establish that an earlier scope
+was confined throughout its lifetime. On a gap, terminate the verified
+scope when possible and retain quarantine and capacity until the required
+evidence exists. Keep static configuration inspection non-executing.
+These are design gates. No profile or distro has been tested here.
+[Linux process security attributes][proc-attr]
 
-**Amendment requiring approval.** Make an enforcing, qualified
-control-plane policy a Linux production prerequisite. Support direct
-execution and unprivileged LXC only where that prerequisite and
-delegation are available. Plain shared-UID DAC plus namespace masking
-does not meet the approved guarantee. Making all SELinux-free hosts or
-stock LXC environments production targets would require another
-qualified profile or an explicit change to the launch and ownership
-architecture. Keep Phase 2C.2 gated on approval of this reference
-profile and the C extension packaging change.
+**Approval needed.** Adopt the technology-neutral acceptance properties
+and approve AppArmor plus the workload guard as the first profile to
+qualify, with systemd recommended for provisioning and still optional.
+The current guarantees conflict with promising stock installation on
+every Linux host or unprivileged Proxmox container. Limit production
+support to explicitly qualified deployments and defer additional
+profiles until there is demand and evidence. This keeps PiTGW to one
+launcher, one reaper and recovery path, and one independently maintained
+reference policy. A switch to separate UIDs or manager-owned operation
+services requires explicit architectural approval. Phase 2C.2 remains
+gated on the enforcement decision.
 
 ## Specification amendments after approval
 
@@ -466,6 +499,7 @@ follow from the present research.
 | Platform-independent units | Fake kernel/registry boundary tests for one-shot claim consumption, concrete-child and request correlation, stale receipts, active-slot and global permit accounting, immutable shutdown deadlines, simulated signal and journal failures, and output draining after invalidation. Exercise every durable transition and every restart decision, including scope mismatch and unknown ownership. A lost PID, spurious event, or successful kill with nonzero membership cannot attest cleanup. |
 | Linux integration | In isolated delegated subtrees, use harmless synthetic children with barriers for normal EOF exit, direct PID wait, bounded descendants in separate sessions, cancellation with two sibling operations, TERM-resistant child and descendant, and bounded concurrent fork versus hard stop. Verify `populated=0` in the affected scope while the other operation remains live, reaping of direct children, and no leakage of lock, credentials or management fds. Inject interruption before leaf creation, before arming, immediately after atomic spawn before PID publication, before and after exec-gate release, during shutdown, and on both sides of cleanup commit and removal. Add stale name/identity, missing armed leaf, inaccessible scope, and unexpected-child cases. Simulate an unresolved kernel wait through the test boundary and require quarantine and retained capacity. |
 | Deployment capability checks | Probe the running kernel, permitted atomic placement and pidfd calls, writable and non-threaded cgroup v2 controls, recursive event reads, finite task budget, stable delegated anchor, exclusive lock behavior, payload access restrictions, reaper behavior and restart semantics. Run separately for the supported systemd configuration, direct launcher, and any claimed LXC profile under its actual UID map, namespace and filters. Fail closed if capability probing or recovery evidence is incomplete. |
+| Enforcement profile qualification | Use a synthetic child through the exact gated exec and verify its kernel-observed confinement and operation scope identity. Include positive controls for adapter cgroup operations, workload threads and local children, and transcript creation and restoration. In disposable scopes, verify denial of control writes, cross-scope placement, alternate mount and descriptor access, supervisor process and manager IPC access, and policy escape across exec. Exercise missing or permissive policy, filter installation failure, restart with changed policy, and a policy change during outstanding work. For Proxmox, also verify the outer and inner enforcement layers and the host launch restrictions. |
 | Real Pi 1.8.0 qualification | After separate approval, run the exact pinned release with isolated sessions and synthetic prompts and tools. Exercise readiness, per-child correlation, cancellation during preflight and generation, late extension continuation after settlement, child/process-tree shutdown, exact restore and replacement vetoes. Use a harmless helper whose session differs from Pi's to check cleanup under both supported deployment paths. Check credential and FD separation, measure startup, transcript restoration, and extension initialization overhead, and confirm failure handling before enabling capabilities. |
 
 [cgroup]: https://docs.kernel.org/admin-guide/cgroup-v2.html
@@ -515,3 +549,15 @@ follow from the present research.
 [setns]: https://www.man7.org/linux/man-pages/man2/setns.2.html
 [setuid]: https://man7.org/linux/man-pages/man2/setuid.2.html
 [proc-attr]: https://man7.org/linux/man-pages/man5/proc_pid_attr.5.html
+[debian-apparmor]: https://wiki.debian.org/AppArmor/HowToUse
+[ubuntu-mac]: https://documentation.ubuntu.com/security/security-features/privilege-restriction/
+[ubuntu-aa]: https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/
+[aa-profile]: https://manpages.ubuntu.com/manpages/noble/man5/apparmor.d.5.html
+[aa-stack]: https://manpages.ubuntu.com/manpages/resolute/man2/aa_stack_profile.2.html
+[aa-hooks]: https://codebrowser.dev/linux/linux/security/apparmor/lsm.c.html#1672
+[aa-exec-source]: https://codebrowser.dev/linux/linux/security/apparmor/domain.c.html#978
+[cg-placement-source]: https://codebrowser.dev/linux/linux/kernel/cgroup/cgroup.c.html#6737
+[seccomp]: https://docs.kernel.org/userspace-api/seccomp_filter.html
+[glibc-clone]: https://sourceware.org/pipermail/glibc-cvs/2021q3/073721.html
+[pve-pct]: https://github.com/proxmox/pve-docs/blob/master/pct.adoc#security-considerations
+[pid-namespaces]: https://man7.org/linux/man-pages/man7/pid_namespaces.7.html
