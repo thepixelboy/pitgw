@@ -45,8 +45,8 @@ Verify Pi RPC behavior against the official documentation and supported Pi versi
 - Use Unix domain sockets for local interprocess communication.
 - Use UTF-8 JSON Lines for RPC communication.
 - Use Pi's native stdin/stdout RPC interface.
-- Keep Pi process supervision independent from IPC, session ownership and Telegram handling. Use the MVP `per_operation` strategy without adding abstractions for future process reuse.
-- Support independent operating system identities for both services.
+- Keep Pi process supervision independent from IPC, session ownership and Telegram handling. Use a fresh Python-supervised Pi subprocess per prompt. Require systemd for supported deployment and exceptional cleanup.
+- Require separate unprivileged operating system identities for both services.
 - Never require root privileges during normal application execution.
 - Never require sudo for communication between components.
 - Do not introduce HTTP servers, external databases, message brokers, or additional network services without explicit approval.
@@ -93,20 +93,20 @@ Support three administrator-controlled modes:
 - `custom`: allow core commands and explicitly configured additional commands.
 - `unrestricted`: allow all RPC capabilities implemented and supported by PiTGW, subject to mandatory security and lifecycle invariants.
 
-The default mode must be `restricted`.
+The default mode must be `restricted`. The functional MVP exposes only the four core methods.
 
 Authentication, structural validation, resource limits, and credential protection must remain active in every mode. Enforce the mandatory ownership and lifecycle rules in [the RPC policy](docs/rpc-policy.md).
 
 RPC policy and Pi tool permissions are independent security controls.
 
-Do not silently modify the administrator's Pi tool configuration.
+Pi tools and extensions are disabled by default and can be enabled by the administrator.
 
 ## Session management
 
 - Maintain independent conversational sessions for each authorized Telegram user.
 - Never implement shared conversational sessions.
 - Prevent cross-user session selection, cancellation, and response routing.
-- Enforce one active operation per user as a mandatory invariant. The adapter owns operation state.
+- Enforce one active operation across the installation. The adapter owns operation state.
 - Do not queue additional prompts in the MVP.
 - Persist session associations across application restarts. Allow explicit replacement of an owned damaged transcript only after ownership, execution and cleanup are reconciled. Preserve the prior transcript and recovery evidence.
 - Do not duplicate Pi's conversation history.

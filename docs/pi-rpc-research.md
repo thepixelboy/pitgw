@@ -1,5 +1,9 @@
 # Pi 1.8.0 RPC research
 
+> Historical upstream research. The policy proposals below predate the
+> simplified MVP. See [current policy](rpc-policy.md) for implemented scope.
+
+
 Phase 1A, 2026-12-09. The compatibility target is the upstream
 `@earendil-works/pi-coding-agent` 1.8.0 release, tag `v1.8.0`, resolved to
 commit `867444aa64f64a5dd69efe74a620530fa5fd37ea`. The package manifest and

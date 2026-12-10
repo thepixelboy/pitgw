@@ -1,0 +1,27 @@
+[Unit]
+Description=PiTGW Telegram gateway
+After=network-online.target pitgw-rpc.service
+Wants=network-online.target pitgw-rpc.service
+
+[Service]
+Type=exec
+User=pitgw-gateway
+Group=pitgw-gateway
+SupplementaryGroups=pitgw-ipc
+ExecStart=/opt/pitgw/bin/pitgw --config /etc/pitgw/gateway.toml
+LoadCredential=telegram-token:/etc/pitgw/credentials/telegram-token
+StateDirectory=pitgw
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+KillMode=control-group
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=3s
+TasksMax=32
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

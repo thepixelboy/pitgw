@@ -1,15 +1,15 @@
 # Unix socket transport
 
-On Linux, start the adapter listener with `pitgw-rpc --config PATH`.
+On Linux, systemd starts the adapter listener with `pitgw-rpc --config PATH`.
 The listener implements the [v1 IPC contract](protocol.md) and checks
 Linux `SO_PEERCRED` before reading the handshake. The configured UID
 allowlist authorizes the local connection. The gateway requires
 `rpc.expected_adapter_user` and verifies the adapter's kernel-reported
 UID before sending hello. Each identity check is mandatory and uses
 Linux `SO_PEERCRED`. The request's Telegram user ID remains an assertion
-by the authenticated gateway. Supported and enabled methods
-return `unavailable` until application handlers exist. Unsupported and
-disallowed methods receive the protocol's existing errors.
+by the authenticated gateway. The adapter exposes prompt, status,
+cancellation and session replacement. Unsupported and disallowed
+methods receive structured errors.
 
 ## Filesystem requirements
 
@@ -29,7 +29,8 @@ provides no assurance about the executable or same-UID compromise.
 A listener refuses every existing entry at the configured name,
 including an apparently stale socket. There is no probe-and-unlink
 sequence. After verifying that no service owns a stale entry, a
-deployment administrator can remove it. Bind is exclusive. The listener
+deployment administrator can remove it. The example unit lets systemd
+remove the dedicated runtime directory between invocations. Bind is exclusive. The listener
 applies and verifies permissions and any configured group before
 listening. On Linux the adapter pins the socket inode after bind and
 checks the current entry against it before cleanup. On development
@@ -63,8 +64,8 @@ retain their connection capacity until they finish. Shutdown closes the
 listener and reports failure if tasks remain after the configured
 grace period. Asyncio requires cooperative cancellation. Configure the
 service supervisor to terminate an instance that stays alive after
-reporting incomplete shutdown. A later phase must supervise committed
-operations independently of the connection and request task.
+reporting incomplete shutdown. The adapter supervises admitted operations
+independently of the connection and request task.
 
 Handlers may publish events after the transport enqueues their
 successful admission. The transport validates complete event envelopes,
@@ -88,5 +89,5 @@ using separate service UIDs, the runtime directory's traversal and
 group permissions, and denied peers that have filesystem access but
 fail UID authorization. Verify the gateway sends zero bytes to a
 wrong-UID listener. Include inode-pinned cleanup and the chosen service
-supervisor in deployment validation. No Pi process, session database,
-or Telegram integration is started by this transport.
+supervisor in deployment validation. The transport hands typed requests
+to the adapter and remains independent of Pi, SQLite and Telegram.

@@ -1,0 +1,9 @@
+[telegram]
+allowed_user_ids = [] # Add explicit numeric Telegram user IDs before service startup.
+
+[rpc]
+socket_path = "/run/pitgw-rpc/rpc.sock"
+expected_adapter_user = "pitgw-adapter"
+
+[storage]
+database_path = "/var/lib/pitgw/gateway.db"

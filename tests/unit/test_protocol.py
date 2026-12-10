@@ -296,7 +296,7 @@ def test_approved_json_examples() -> None:
                 case _:
                     pytest.fail("unknown or unverified example")
             count += 1
-    assert count == 16
+    assert count == 12
 
 
 def test_new_session_terminal_cannot_include_text() -> None:

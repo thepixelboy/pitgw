@@ -38,6 +38,7 @@ id_ed25519
 # Local deployment configuration
 /deploy/local/
 gateway.toml
+adapter.toml
 rpc.toml
 !/examples/config/gateway.toml
 !/examples/config/rpc.toml
@@ -48,6 +49,8 @@ rpc.toml
 *.local.yml
 
 # Local state
+*.db
+*.db-*
 *.sqlite3
 *.sqlite3-*
 *.sock

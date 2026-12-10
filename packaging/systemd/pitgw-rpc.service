@@ -1,0 +1,30 @@
+[Unit]
+Description=PiTGW Pi RPC adapter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+Environment=HOME=/var/lib/pitgw-rpc
+User=pitgw-adapter
+Group=pitgw-ipc
+ExecStart=/opt/pitgw/bin/pitgw-rpc --config /etc/pitgw/adapter.toml
+RuntimeDirectory=pitgw-rpc
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=no
+StateDirectory=pitgw-rpc pitgw-rpc/sessions pitgw-rpc/work
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+KillMode=control-group
+SendSIGKILL=yes
+TimeoutStopSec=45s
+Restart=on-failure
+RestartSec=3s
+TasksMax=64
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

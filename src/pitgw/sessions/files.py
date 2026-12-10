@@ -1,13 +1,11 @@
 """Protected descriptor-relative storage and read-only Pi transcript checks."""
 
-import hashlib
 import os
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -38,65 +36,6 @@ _RECORD_TYPES = frozenset(
         "session_info",
     }
 )
-
-
-MAX_DIRECTORY_ENTRIES = 4096
-EMPTY_NAMESPACE = hashlib.sha256().hexdigest()
-
-type Stamp = tuple[str, str, int, int, int, int, int, int]
-
-
-def stamp(info: os.stat_result) -> Stamp:
-    return (
-        *identity(info),
-        info.st_uid,
-        info.st_mode,
-        info.st_nlink,
-        info.st_size,
-        info.st_mtime_ns,
-        info.st_ctime_ns,
-    )
-
-
-@dataclass(frozen=True)
-class FileEvidence:
-    stamp: Stamp
-    digest: str
-
-    @property
-    def identity(self) -> Identity:
-        return self.stamp[:2]
-
-
-def namespace(parent: int, *, exclude: str | None = None) -> str:
-    """Fingerprint a bounded directory inventory. Never select its entries."""
-    entries: list[tuple[bytes, Identity]] = []
-    try:
-        # Use an independent directory offset.
-        fd = os.open(".", _DIR | os.O_RDONLY, dir_fd=parent)
-        try:
-            with os.scandir(fd) as listing:
-                for entry in listing:
-                    if entry.name == exclude:
-                        continue
-                    if len(entries) >= MAX_DIRECTORY_ENTRIES:
-                        raise UnsafeStorage(
-                            "session directory exceeds inspection budget"
-                        )
-                    entries.append(
-                        (
-                            os.fsencode(entry.name),
-                            identity(entry.stat(follow_symlinks=False)),
-                        )
-                    )
-        finally:
-            os.close(fd)
-    except OSError:
-        raise UnsafeStorage("cannot inspect session directory") from None
-    digest = hashlib.sha256()
-    for name, metadata in sorted(entries):
-        digest.update(name + b"\0" + repr(metadata).encode("ascii") + b"\0")
-    return digest.hexdigest()
 
 
 def identity(info: os.stat_result) -> Identity:
@@ -219,16 +158,6 @@ def native_basename(parent: Path, path: str, pi_id: str) -> str:
     return target.name
 
 
-def require_absent(parent: int, name: str) -> None:
-    try:
-        entry_stat(parent, name)
-    except FileNotFoundError:
-        return
-    except OSError:
-        pass
-    raise UnusableTranscript("fresh transcript locator is not absent")
-
-
 def _regular(info: os.stat_result) -> bool:
     # Pi may inherit a readable file mode inside the private directory.
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _protected(info)
@@ -237,23 +166,20 @@ def _regular(info: os.stat_result) -> bool:
 def _record(
     file: BinaryIO,
     remaining: int,
-    update: Callable[[bytes], None],
 ) -> tuple[dict[str, object] | None, int]:
     line = file.readline(min(MAX_RECORD_BYTES + 2, remaining + 1))
     if not line:
         return None, 0
     if len(line) > remaining:
         raise UnusableTranscript("transcript exceeds the inspection budget")
-    update(line)
     try:
         return decode_frame(line, MAX_RECORD_BYTES), len(line)
     except ProtocolError:
         raise UnusableTranscript("invalid transcript record") from None
 
 
-def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> str:
-    digest = hashlib.sha256()
-    header, consumed = _record(file, MAX_TRANSCRIPT_BYTES, digest.update)
+def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> None:
+    header, consumed = _record(file, MAX_TRANSCRIPT_BYTES)
     if (
         header is None
         or header.get("type") != "session"
@@ -271,7 +197,7 @@ def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> str:
     references: list[tuple[str, str]] = []
     conversation = False
     while True:
-        record, size = _record(file, MAX_TRANSCRIPT_BYTES - consumed, digest.update)
+        record, size = _record(file, MAX_TRANSCRIPT_BYTES - consumed)
         if record is None:
             break
         consumed += size
@@ -310,7 +236,6 @@ def _inspect(file: BinaryIO, pi_id: str, cwd: Path) -> str:
     if not conversation:
         raise UnusableTranscript("transcript has no durable conversation")
     _validate_branches(children, references)
-    return digest.hexdigest()
 
 
 def _context_reference(
@@ -415,7 +340,7 @@ def transcript(
     expected: Identity | None,
     *,
     durable: bool = False,
-) -> Iterator[FileEvidence]:
+) -> Iterator[Identity]:
     """Inspect an exact Pi transcript and keep its inode pinned during handoff."""
     try:
         before = entry_stat(parent, name)
@@ -435,7 +360,7 @@ def transcript(
             raise UnusableTranscript("transcript identity changed")
         try:
             with os.fdopen(os.dup(fd), "rb") as stream:
-                digest = _inspect(stream, pi_id, cwd)
+                _inspect(stream, pi_id, cwd)
             after = os.fstat(fd)
             if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
                 after.st_size,
@@ -449,7 +374,7 @@ def transcript(
                 os.fsync(parent)
         except (OSError, UnsafeStorage):
             raise UnusableTranscript("cannot verify transcript identity") from None
-        yield FileEvidence(stamp(opened), digest)
+        yield actual
         try:
             verify_entry(parent, name, actual, fd)
             after = os.fstat(fd)

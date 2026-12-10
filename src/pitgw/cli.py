@@ -9,6 +9,7 @@ from argparse import SUPPRESS, ArgumentParser, Namespace
 from importlib.metadata import version
 from typing import NoReturn
 
+from pitgw.adapter import Adapter
 from pitgw.config import ConfigError
 from pitgw.config.credentials import select_credential
 from pitgw.config.loading import effective_config, load_adapter, load_gateway
@@ -17,6 +18,8 @@ from pitgw.ipc.peer import PeerError
 from pitgw.ipc.server import AdapterServer, ShutdownError
 from pitgw.ipc.socket_path import SocketPathError
 from pitgw.policy import Mode
+from pitgw.sessions.models import RegistryError
+from pitgw.sessions.registry import exclusive_registry
 
 _COMMON = {
     "--database": ("storage.database_path", str),
@@ -94,6 +97,21 @@ def _parse(
     lists = _ADAPTER_LISTS if adapter else _GATEWAY_LISTS
     for flag, (setting, _) in options.items():
         parser.add_argument(flag, dest=setting, default=SUPPRESS, metavar="VALUE")
+    if adapter:
+        for option in ("tools", "extensions"):
+            group = parser.add_mutually_exclusive_group()
+            group.add_argument(
+                f"--enable-{option}",
+                dest=f"pi.enable_{option}",
+                action="store_true",
+                default=SUPPRESS,
+            )
+            group.add_argument(
+                f"--disable-{option}",
+                dest=f"pi.enable_{option}",
+                action="store_false",
+                default=SUPPRESS,
+            )
     for append, clear, setting, _ in lists:
         group = parser.add_mutually_exclusive_group()
         group.add_argument(append, dest=setting, action="append", default=SUPPRESS)
@@ -115,6 +133,9 @@ def _parse(
                 if kind is int
                 else raw[setting]
             )
+    for setting in ("pi.enable_tools", "pi.enable_extensions"):
+        if setting in raw:
+            values[setting] = raw[setting]
     return parsed, values
 
 
@@ -137,15 +158,31 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
             if config.security.rpc.mode is Mode.UNRESTRICTED:
                 print("warning: unrestricted RPC policy selected", file=sys.stderr)
             if not args.check_config and not args.show_config:
+                _require_systemd(config.peer_uids)
                 asyncio.run(_serve_adapter(config))
                 return
             effective = effective_config(config)
         else:
             gateway = load_gateway(args.config, overrides)
             credential = select_credential(gateway.telegram.token_file, os.environ)
+            if not args.check_config and not args.show_config:
+                _require_systemd((gateway.adapter_uid,))
+                from pitgw.gateway import run_gateway
+
+                try:
+                    run_gateway(gateway, credential)
+                except RegistryError:
+                    raise
+                except Exception:
+                    parser.exit(
+                        2, f"{program}: Telegram polling could not run safely\n"
+                    )
+                return
             effective = effective_config(gateway, token_source=credential.source)
     except PeerError:
         parser.exit(2, f"{program}: Linux SO_PEERCRED is required\n")
+    except RegistryError as error:
+        parser.exit(2, f"{program}: {error}\n")
     except SocketPathError as error:
         parser.exit(2, f"{program}: {error}\n")
     except ShutdownError:
@@ -158,8 +195,14 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
         parser.exit(2, f"{program}: configuration error: {error}\n")
     if args.show_config:
         print(json.dumps(effective, ensure_ascii=True, indent=2, allow_nan=False))
-    elif not args.check_config:
-        parser.exit(2, f"{program}: service execution is not implemented\n")
+
+
+def _require_systemd(peer_uids: tuple[int, ...]) -> None:
+    if sys.platform != "linux" or not os.environ.get("INVOCATION_ID"):
+        raise ConfigError("service execution requires Linux under systemd")
+    uid = os.geteuid()
+    if uid == 0 or 0 in peer_uids or uid in peer_uids:
+        raise ConfigError("services require separate unprivileged Unix users")
 
 
 async def _serve_adapter(config: AdapterConfig) -> None:
@@ -178,8 +221,27 @@ async def _serve_adapter(config: AdapterConfig) -> None:
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, request_shutdown)
     try:
-        async with AdapterServer(config) as server:
-            await server.serve()
+        with exclusive_registry(config.storage.database_path):
+            adapter = Adapter(config)
+            try:
+                async with AdapterServer(config, adapter.handle) as server:
+                    listener = asyncio.create_task(server.serve())
+                    fatal = asyncio.create_task(adapter.fatal.wait())
+                    try:
+                        await asyncio.wait(
+                            (listener, fatal), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if fatal.done():
+                            raise ShutdownError(
+                                "Pi cleanup requires a systemd service restart"
+                            )
+                        await listener
+                    finally:
+                        listener.cancel()
+                        fatal.cancel()
+                        await asyncio.gather(listener, fatal, return_exceptions=True)
+            finally:
+                await adapter.close()
     except asyncio.CancelledError:
         pass
     except ShutdownError as error:
@@ -197,10 +259,10 @@ class _SafeParser(ArgumentParser):
 
 
 def gateway_main() -> None:
-    """Run local configuration inspection for the Telegram gateway."""
-    _run_cli("pitgw", "PiTGW Telegram gateway (development scaffold).", adapter=False)
+    """Run the Telegram gateway."""
+    _run_cli("pitgw", "PiTGW Telegram gateway.", adapter=False)
 
 
 def rpc_main() -> None:
-    """Run local configuration inspection for the RPC adapter."""
-    _run_cli("pitgw-rpc", "PiTGW RPC adapter (development scaffold).", adapter=True)
+    """Run the RPC adapter."""
+    _run_cli("pitgw-rpc", "PiTGW RPC adapter.", adapter=True)

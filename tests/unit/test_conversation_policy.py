@@ -1,8 +1,5 @@
 """Authorization-independent policy and precise Unicode conversation rules."""
 
-import re
-from pathlib import Path
-
 import pytest
 
 from pitgw.conversation import (
@@ -102,16 +99,16 @@ def test_no_custom_policy_bypasses(mode: Mode, names: tuple[str, ...]) -> None:
         Policy(mode, names)
 
 
-def test_native_catalogue_matches_policy_matrix() -> None:
-    policy = Policy(Mode.CUSTOM, ("get_available_thinking_levels",))
-    assert policy.allows(Method.THINKING_LEVELS)
-    text = (Path(__file__).resolve().parents[2] / "docs/rpc-policy.md").read_text(
-        encoding="utf-8"
-    )
-    rows = re.findall(r"^\| `([a-z_]+)` · (.*)$", text, re.M)
-    assert len(rows) == 34
-    for name, row in rows:
-        mode = row.split(" | ")[4]
-        expected = {"Core": "core", "Opt-in": "optional"}.get(mode, mode.lower())
-        assert classify_native(name) is NativeClass(expected)
+def test_native_commands_are_never_callable_over_ipc() -> None:
+    policy = Policy(Mode.UNRESTRICTED)
+    for name in (
+        "get_state",
+        "abort",
+        "bash",
+        "switch_session",
+        "steer",
+        "follow_up",
+        "raw",
+    ):
+        assert not policy.allows(name)
     assert classify_native("raw") is NativeClass.UNKNOWN

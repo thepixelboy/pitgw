@@ -65,6 +65,8 @@ class Pi:
     working_directory: str
     session_directory: str
     process_strategy: str = "per_operation"
+    enable_tools: bool = False
+    enable_extensions: bool = False
     args: tuple[str, ...] = ()
     inherit_environment: tuple[str, ...] = ()
 
@@ -88,7 +90,7 @@ class Security:
 
 @dataclass(frozen=True)
 class AdapterLimits:
-    max_active_processes: int = 3
+    max_active_processes: int = 1
     max_request_bytes: int = 65536
     max_event_bytes: int = 8388608
     max_operation_output_bytes: int = 16777216

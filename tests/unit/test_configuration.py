@@ -560,3 +560,26 @@ def test_gateway_inspection_rejects_unsafe_socket_ancestry(
         ConfigError, match="rpc.socket_path requires protected ancestry"
     ):
         load_gateway(gateway_toml, {"rpc.socket_path": str(parent / "rpc")})
+
+
+def test_pi_tools_extensions_and_global_operation_defaults(adapter_toml: str) -> None:
+    config = load_adapter(adapter_toml)
+    assert not config.pi.enable_tools and not config.pi.enable_extensions
+    assert config.limits.max_active_processes == 1
+    for overrides in (
+        {"pi.enable_tools": 1},
+        {"pi.args": ["--tools", "read"]},
+        {"pi.args": ["--extension", "admin-extension"]},
+        {"limits.max_active_processes": 2},
+    ):
+        with pytest.raises(ConfigError):
+            load_adapter(adapter_toml, overrides)
+    config = load_adapter(
+        adapter_toml,
+        {
+            "pi.enable_tools": True,
+            "pi.enable_extensions": True,
+            "pi.args": ["--tools", "read", "--extension", "admin-extension"],
+        },
+    )
+    assert config.pi.enable_tools and config.pi.enable_extensions

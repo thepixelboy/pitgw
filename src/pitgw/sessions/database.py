@@ -15,127 +15,29 @@ from pitgw.sessions.files import (
 )
 from pitgw.sessions.models import Identity, RegistryBusy, RegistryError, UnsafeStorage
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _APPLICATION_ID = 0x50495447
 _BUSY_SECONDS = 0.25
-_VERSION_2 = (
-    """CREATE TABLE owners (
-        user_id INTEGER PRIMARY KEY CHECK(user_id BETWEEN 1 AND 9007199254740991),
-        storage_id TEXT NOT NULL UNIQUE,
-        storage_dev TEXT NOT NULL,
-        storage_ino TEXT NOT NULL,
-        recovery TEXT CHECK(recovery IN ('cleanup_unverified', 'ownership_unverified',
-                        'interrupted_reconciling', 'transcript_unusable'))
-    )""",
-    """CREATE TABLE sessions (
-        user_id INTEGER NOT NULL REFERENCES owners(user_id),
-        slot TEXT NOT NULL CHECK(slot IN ('owned', 'candidate')),
-        session_id TEXT NOT NULL UNIQUE,
+_SCHEMA = (
+    """CREATE TABLE conversations (
+        user_id INTEGER PRIMARY KEY,
         generation TEXT NOT NULL UNIQUE,
-        dir_id TEXT NOT NULL,
         dir_dev TEXT NOT NULL,
         dir_ino TEXT NOT NULL,
-        cwd TEXT NOT NULL,
-        cwd_dev TEXT NOT NULL,
-        cwd_ino TEXT NOT NULL,
-        pi_id TEXT UNIQUE,
         filename TEXT,
+        native_id TEXT,
         file_dev TEXT,
         file_ino TEXT,
-        namespace TEXT,
-        touched INTEGER NOT NULL DEFAULT 0 CHECK(touched IN (0, 1)),
-        PRIMARY KEY(user_id, slot),
-        UNIQUE(user_id, dir_id, filename),
-        UNIQUE(file_dev, file_ino),
-        CHECK((pi_id IS NULL) = (filename IS NULL)),
-        CHECK((file_dev IS NULL) = (file_ino IS NULL)),
-        CHECK(file_dev IS NULL OR pi_id IS NOT NULL),
-        CHECK(touched = 0 OR pi_id IS NOT NULL)
+        interrupted INTEGER NOT NULL DEFAULT 0 CHECK(interrupted IN (0, 1)),
+        CHECK((filename IS NULL) = (native_id IS NULL)),
+        CHECK((filename IS NULL) = (file_dev IS NULL)),
+        CHECK((filename IS NULL) = (file_ino IS NULL))
     )""",
-    """CREATE TABLE operations (
-        user_id INTEGER PRIMARY KEY REFERENCES owners(user_id),
-        op_id TEXT NOT NULL UNIQUE,
-        kind TEXT NOT NULL CHECK(kind IN ('prompt', 'new_session')),
-        admission_gen TEXT,
-        fence_gen TEXT,
-        origin_connection TEXT NOT NULL,
-        origin_id INTEGER NOT NULL CHECK(origin_id BETWEEN 1 AND 9007199254740991),
-        child_id TEXT UNIQUE,
-        instance_id TEXT UNIQUE,
-        instance_session_gen TEXT,
-        baseline TEXT,
-        launch_stamps TEXT,
-        started INTEGER NOT NULL DEFAULT 0 CHECK(started IN (0, 1)),
-        preflight_id TEXT,
-        preflight_pi_id TEXT,
-        preflight_filename TEXT,
-        dispatch_id TEXT,
-        replacement_id TEXT,
-        terminal_id TEXT,
-        replacement TEXT CHECK(replacement IN ('vetoed', 'replaced')),
-        preflight INTEGER NOT NULL DEFAULT 0 CHECK(preflight IN (0, 1)),
-        dispatched INTEGER NOT NULL DEFAULT 0 CHECK(dispatched IN (0, 1)),
-        cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0, 1)),
-        recovering INTEGER NOT NULL DEFAULT 0 CHECK(recovering IN (0, 1)),
-        cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN (0, 1)),
-        abandoned INTEGER NOT NULL CHECK(abandoned IN (0, 1)),
-        reported INTEGER NOT NULL DEFAULT 0 CHECK(reported IN (0, 1)),
-        CHECK((instance_id IS NULL) = (baseline IS NULL)),
-        CHECK((instance_id IS NULL) = (instance_session_gen IS NULL)),
-        CHECK((instance_id IS NULL) = (launch_stamps IS NULL)),
-        CHECK(instance_id IS NULL OR child_id IS NOT NULL),
-        CHECK(instance_id IS NOT NULL OR (started = 0 AND cleaned = 0)),
-        CHECK(preflight_id IS NULL OR started = 1),
-        CHECK(preflight = 0 OR (preflight_id IS NOT NULL
-            AND preflight_pi_id IS NOT NULL AND preflight_filename IS NOT NULL)),
-        CHECK(dispatched = 0 OR (preflight = 1 AND dispatch_id IS NOT NULL)),
-        CHECK(replacement_id IS NULL OR (kind = 'new_session' AND dispatched = 1)),
-        CHECK(replacement IS NULL OR replacement_id IS NOT NULL),
-        CHECK(abandoned = 0 OR kind = 'new_session'),
-        CHECK(reported = 0 OR recovering = 1)
-    )""",
-    """CREATE TABLE terminal (
-        user_id INTEGER PRIMARY KEY REFERENCES owners(user_id),
-        op_id TEXT NOT NULL UNIQUE,
-        admission_gen TEXT,
-        origin_connection TEXT NOT NULL,
-        origin_id INTEGER NOT NULL CHECK(origin_id BETWEEN 1 AND 9007199254740991),
-        outcome TEXT NOT NULL CHECK(outcome IN
-                      ('succeeded', 'failed', 'cancelled', 'interrupted', 'uncertain')),
-        reason TEXT,
-        result_generation TEXT,
-        CHECK(
-            (outcome = 'succeeded' AND reason IS NULL) OR
-            (reason IS NOT NULL AND (
-                (outcome = 'failed' AND reason IN
-                    ('startup_failed', 'preflight_rejected', 'native_failure',
-                     'session_vetoed', 'output_limit')) OR
-                (outcome = 'cancelled' AND reason = 'cancel_requested') OR
-                (outcome = 'interrupted' AND reason IN
-                    ('process_exit', 'deadline_exceeded', 'adapter_restart')) OR
-                (outcome = 'uncertain' AND reason IN
-                    ('protocol_violation', 'completion_unverified',
-                     'cancellation_unverified', 'cleanup_unverified',
-                     'session_inconsistent', 'replacement_unverified',
-                     'adapter_restart'))
-            ))
-        )
+    """CREATE TABLE telegram_updates (
+        update_id INTEGER PRIMARY KEY,
+        seen INTEGER NOT NULL
     )""",
 )
-_SCOPE_SCHEMA = """CREATE TABLE containment (
-    scope_id TEXT PRIMARY KEY NOT NULL,
-    user_id INTEGER NOT NULL REFERENCES owners(user_id),
-    op_id TEXT NOT NULL,
-    admission_gen TEXT,
-    session_gen TEXT NOT NULL,
-    instance_id TEXT NOT NULL UNIQUE,
-    anchor TEXT NOT NULL,
-    leaf_dev TEXT,
-    leaf_ino TEXT,
-    cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN (0, 1)),
-    CHECK((leaf_dev IS NULL) = (leaf_ino IS NULL))
-)"""
-_SCHEMA = (*_VERSION_2, _SCOPE_SCHEMA)
 
 
 def _safe_file(info: os.stat_result) -> bool:
@@ -174,14 +76,7 @@ class Database:
             with directory(self.path.parent, private=True) as parent:
                 self._parent_id = identity(os.fstat(parent))
                 created, self._identity = self._open(parent, may_initialize)
-                legacy = False
-                if not created:
-                    with self.transaction(_initialize=True) as conn:
-                        legacy = conn.execute("PRAGMA user_version").fetchone()[0] == 2
-                # The schema check and any upgrade share a write fence.
-                with self.transaction(
-                    write=created or legacy, _initialize=True
-                ) as conn:
+                with self.transaction(write=created, _initialize=created) as conn:
                     self._schema(conn, created)
                 if created:
                     os.fsync(parent)
@@ -279,21 +174,15 @@ class Database:
             for statement in _SCHEMA:
                 conn.execute(statement)
             conn.execute("PRAGMA application_id=1346982983")
-            conn.execute("PRAGMA user_version=3")
+            conn.execute("PRAGMA user_version=4")
             return
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        legacy = version == 2 and (
-            conn.execute("PRAGMA application_id").fetchone()[0] == _APPLICATION_ID
-        )
-        if not legacy:
-            Database._verify_version(conn)
         actual = {
             row[0]
             for row in conn.execute(
                 "SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
             )
         }
-        if actual != set(_VERSION_2 if legacy else _SCHEMA):
+        if actual != set(_SCHEMA):
             raise RegistryError(
                 "session database schema does not match the supported version"
             )
@@ -302,16 +191,6 @@ class Database:
             or conn.execute("PRAGMA foreign_key_check").fetchone() is not None
         ):
             raise RegistryError("session database failed its integrity check")
-        if legacy:
-            if conn.execute(
-                "SELECT 1 FROM operations "
-                "WHERE instance_id IS NOT NULL AND cleaned=0 LIMIT 1"
-            ).fetchone():
-                raise RegistryError(
-                    "preserve the version 2 registry with unresolved launch for review"
-                )
-            conn.execute(_SCOPE_SCHEMA)
-            conn.execute("PRAGMA user_version=3")
 
     @staticmethod
     def _verify_version(conn: sqlite3.Connection) -> None:

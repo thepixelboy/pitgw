@@ -65,6 +65,7 @@ class Simulator:
         self.size = size
         self.session = 1
         self.messages = 0
+        self.ready_marker: Path | None = None
         self.pending: dict[str, object] | None = None
         self.streaming = False
         self.ui_id: str | None = None
@@ -140,8 +141,8 @@ class Simulator:
                 json.dumps(
                     {
                         "type": "message",
-                        "id": f"entry-{self.messages}",
-                        "parentId": f"entry-{self.messages - 1}"
+                        "id": f"{self.messages:08x}",
+                        "parentId": f"{self.messages - 1:08x}"
                         if self.messages > 1
                         else None,
                         "timestamp": "2000-01-01T00:00:00.000Z",
@@ -190,6 +191,8 @@ class Simulator:
         if self.scenario != "early-events":
             self.start()
         if self.scenario == "active-cancel":
+            if self.ready_marker is not None:
+                self.ready_marker.touch()
             return
         if self.scenario == "retry":
             emit({"type": "agent_end", "messages": [], "willRetry": True})
@@ -257,6 +260,18 @@ def main() -> None:
     parser.add_argument("--session-dir", type=Path, required=True)
     parser.add_argument("--delay-seconds", type=float, default=0.05)
     parser.add_argument("--oversized-bytes", type=int, default=100_000)
+    parser.add_argument("--mode", choices=["rpc"])
+    parser.add_argument("--session", type=Path)
+    parser.add_argument("--ready-marker", type=Path)
+    for switch in (
+        "tools",
+        "extensions",
+        "skills",
+        "prompt-templates",
+        "context-files",
+        "mcp",
+    ):
+        parser.add_argument(f"--no-{switch}", action="store_true")
     options = parser.parse_args()
     if options.scenario == "stalled-shutdown":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -266,6 +281,13 @@ def main() -> None:
         options.delay_seconds,
         options.oversized_bytes,
     )
+    simulator.ready_marker = options.ready_marker
+    if options.session is not None:
+        if options.session != simulator.transcript:
+            raise SystemExit(29)
+        simulator.messages = (
+            len(options.session.read_text(encoding="utf-8").splitlines()) - 1
+        )
     if options.scenario == "startup-cancel":
         emit(
             {

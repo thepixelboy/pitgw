@@ -71,6 +71,10 @@ def _convert(value: object, expected: object, key: str) -> object:
         except UnicodeError:
             raise ConfigError(f"{key} must contain valid Unicode") from None
         return value
+    if expected is bool:
+        if type(value) is not bool:
+            raise ConfigError(f"{key} must be a boolean")
+        return value
     if expected is int:
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ConfigError(f"{key} must be a positive integer")
@@ -208,6 +212,15 @@ def load_adapter(
         )
     validate_socket_mode(server.socket_mode)
     validate_pi_args(pi.args)
+    if limits.max_active_processes != 1:
+        raise ConfigError("limits.max_active_processes must be 1")
+    if not pi.enable_tools and {"--tools", "--exclude-tools"}.intersection(pi.args):
+        raise ConfigError("Pi tool options require pi.enable_tools")
+    if not pi.enable_extensions and "--extension" in pi.args:
+        raise ConfigError("Pi extension options require pi.enable_extensions")
+    if {"--skill", "--prompt-template"}.intersection(pi.args):
+        raise ConfigError("Pi skills and prompt templates are disabled")
+
     validate_environment(pi.inherit_environment)
     peer_uids = resolve_peers(server.allowed_peer_users)
     socket_gid = resolve_group(server.socket_group)
@@ -255,6 +268,8 @@ def effective_config(
             "working_directory": config.pi.working_directory,
             "session_directory": config.pi.session_directory,
             "process_strategy": config.pi.process_strategy,
+            "enable_tools": config.pi.enable_tools,
+            "enable_extensions": config.pi.enable_extensions,
             "args": ["<redacted>"] * len(config.pi.args),
             "inherit_environment": ["<redacted>"] * len(config.pi.inherit_environment),
         },

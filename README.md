@@ -1,30 +1,17 @@
 # PiTGW
 
-PiTGW (Pi Telegram Gateway) is a self-hosted gateway being developed to connect
-Telegram to Pi Agent through Pi's native RPC interface.
+PiTGW is a self-hosted Telegram gateway for Pi Agent. It uses two Python
+services and isolated per-user Pi transcripts. Authorized users can send
+prompts, check status, cancel a run or start a fresh conversation.
+The adapter runs one operation at a time without a queue.
 
-Both commands support local configuration validation and sanitized inspection.
-Use the separate settings in [the configuration specification](docs/configuration.md).
-`--check-config` and `--show-config` run without starting Pi or connecting
-to Telegram. On Linux, `pitgw-rpc --config PATH` starts the authenticated
-local listener. Adapter operations return `unavailable` until their
-application handlers are implemented. See the [socket deployment guide](docs/unix-transport.md).
+The initial deployment targets Linux under systemd and Pi 1.8.0.
+See the [deployment guide](docs/deployment.md) and
+[configuration reference](docs/configuration.md). Tools and extensions
+require administrator opt-in.
 
-## Local development
+Develop with `uv sync --locked` and `uv run pytest`. Tests use synthetic Pi
+and Telegram fixtures. Linux peer credentials, systemd behavior and real Pi
+deployment require separate qualification.
 
-Use Python 3.12 or later and uv. Linux is the production target. macOS can run
-the scaffolds and development checks.
-
-```sh
-uv sync --locked
-uv run --locked pitgw --help
-uv run --locked pitgw --version
-uv run --locked pitgw-rpc --help
-uv run --locked pitgw-rpc --version
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for quality checks and dependency
-maintenance. The [MVP specification](docs/mvp.md) describes the planned scope
-and milestone sequence.
-
-PiTGW is licensed under the [MIT License](LICENSE).
+MIT licensed.

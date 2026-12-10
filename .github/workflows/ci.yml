@@ -33,14 +33,6 @@ jobs:
       - run: uv run --locked mypy
       - run: uv run --locked pytest
       - run: uv run --locked bandit -c pyproject.toml -r src
-      - name: Analyze native launcher and compile the synthetic workload
-        run: |
-          include=$(uv run --locked python -c 'import sysconfig; print(sysconfig.get_path("include"))')
-          clang --analyze -std=c11 -Wall -Wextra -Werror -Wpedantic \
-            -Xanalyzer -analyzer-werror -DPy_LIMITED_API=0x030C0000 \
-            -I "$include" -o "$RUNNER_TEMP/launch.plist" src/pitgw/supervision/_launch.c
-          cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
-            tests/fixtures/contained_workload.c -o "$RUNNER_TEMP/pitgw-synthetic"
       - name: Audit locked dependencies
         run: |
           uv export --locked --no-emit-project -o .venv/audit-requirements.txt
@@ -59,18 +51,3 @@ jobs:
           "$wheel_test_dir/venv/bin/pitgw" --version
           "$wheel_test_dir/venv/bin/pitgw-rpc" --help
           "$wheel_test_dir/venv/bin/pitgw-rpc" --version
-          "$wheel_python" -c 'import os; from pitgw.supervision import _launch; fd = os.open("/", os.O_RDONLY); assert not _launch.is_cgroup(fd); os.close(fd)'
-          ls "$wheel_test_dir"/dist/*-cp312-abi3-linux_*.whl
-      - name: Instrument native boundary with ASan and UBSan
-        if: matrix.runner == 'ubuntu-24.04' && matrix.python == '3.12'
-        run: |
-          native_dir=$(mktemp -d)
-          uv build --sdist --out-dir "$native_dir/source"
-          CC=gcc CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' \
-            LDFLAGS='-fsanitize=address,undefined' \
-            uv build "$native_dir"/source/*.tar.gz --wheel --out-dir "$native_dir"
-          uv pip install --reinstall --no-deps "$native_dir"/*.whl
-          LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
-            ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-            .venv/bin/python -m pytest --no-cov \
-            tests/integration/test_linux_supervision.py -k native_boundary

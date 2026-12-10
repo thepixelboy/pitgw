@@ -1,0 +1,13 @@
+[server]
+socket_path = "/run/pitgw-rpc/rpc.sock"
+socket_group = "pitgw-ipc"
+allowed_peer_users = ["pitgw-gateway"]
+
+[pi]
+executable = "/opt/pi/bin/pi"
+working_directory = "/var/lib/pitgw-rpc/work"
+session_directory = "/var/lib/pitgw-rpc/sessions"
+inherit_environment = ["PATH", "HOME"]
+
+[storage]
+database_path = "/var/lib/pitgw-rpc/sessions.db"
