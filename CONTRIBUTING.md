@@ -35,12 +35,26 @@ Update and review `uv.lock` with dependency changes. Check upstream
 maintenance, Python compatibility, licensing, and vulnerabilities for the
 resolved dependency graph. Run the locked checks after updating.
 
-The sole declared runtime dependency is
+The Telegram runtime dependency is
 [python-telegram-bot](https://pypi.org/project/python-telegram-bot/), the async
 Telegram Bot API client required by the MVP. It will handle bot credentials at
 runtime. It is LGPL-3.0-only and is installed separately by the package
 manager. PiTGW's wheel contains its own MIT-licensed code. Review LGPL notices,
 replacement rights, and source obligations before distributing any bundle
 that includes the library. See [LGPL-3.0, section 4](https://www.gnu.org/licenses/lgpl-3.0.html#section4).
+
+[markdown-it-py](https://pypi.org/project/markdown-it-py/) parses assistant
+Markdown without raw HTML. PiTGW consumes its token tree and emits its own
+limited Telegram markup. The maintained parser and its small URL-parsing
+dependency [mdurl](https://pypi.org/project/mdurl/) are MIT-licensed and already
+present in the development lock through Rich. Keep the parser updated and
+audit it as part of the production dependency graph.
+
+[graphemeu](https://pypi.org/project/graphemeu/) implements Unicode UAX #29
+extended grapheme boundaries for message splitting. It is an MIT-licensed,
+pure-Python fork that ships the current Unicode tables in a small wheel.
+Using its segmentation covers scripts and emoji beyond the Unicode
+categories exposed by the standard library. Audit Unicode-boundary
+regressions when updating the locked release.
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting.

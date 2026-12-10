@@ -421,6 +421,15 @@ wheels = [
 ]
 
 [[package]]
+name = "graphemeu"
+version = "0.11.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/63/f6/6a1f04e839f9200402bdae9dc9c47ffc481082d530599e034d74452a1603/graphemeu-0.11.0.tar.gz", hash = "sha256:d03e0f625dcf8c6ff81e52d85bacad3f1ecf66c54df27a2dbd0544a0d02903d4", size = 373543, upload-time = "2026-09-22T06:45:59.535Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/61/ec/69a36a4a669e968088448f69f10b2333e3218d0ebec043a6064b6af5f3e8/graphemeu-0.11.0-py3-none-any.whl", hash = "sha256:fd52b7e88ccc8d7523466be6694486eb14ae91b1cef4bb5aae37339543d09237", size = 23175, upload-time = "2026-09-22T06:45:58.324Z" },
+]
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -839,6 +848,8 @@ name = "pitgw"
 version = "0.1.0.dev0"
 source = { editable = "." }
 dependencies = [
+    { name = "graphemeu" },
+    { name = "markdown-it-py" },
     { name = "python-telegram-bot" },
 ]
 
@@ -855,7 +866,11 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "python-telegram-bot", specifier = ">=22.8,<23" }]
+requires-dist = [
+    { name = "graphemeu", specifier = ">=0.11,<0.12" },
+    { name = "markdown-it-py", specifier = ">=4.3,<5" },
+    { name = "python-telegram-bot", specifier = ">=22.8,<23" },
+]
 
 [package.metadata.requires-dev]
 dev = [

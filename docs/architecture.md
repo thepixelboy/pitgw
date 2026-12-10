@@ -7,6 +7,25 @@ unprivileged Unix users. A shared IPC group grants access to the Unix socket.
 Each endpoint checks its peer UID with Linux `SO_PEERCRED` before exchanging
 application data. See [the protocol](protocol.md).
 
+The gateway renders assistant Markdown as escaped Telegram HTML, accepts
+HTTP(S) links and disables previews. It retains at most 48 KiB of text plus
+tag bytes during rendering and sends at most 48 KiB of HTML in 12 messages
+per reply, including a reserved truncation notice. A message carries at most
+4,096 UTF-16 units of visible text and 32 KiB of HTML before parsing. The
+existing IPC response limit also bounds Markdown input to the gateway.
+
+Splits prefer paragraph, line or word boundaries within Unicode extended
+grapheme boundaries. A cluster too large for a message splits at a code
+point. Fenced code keeps its whitespace and line endings as parsed. Visible
+separators outside the code protect edge whitespace from Telegram's
+message trimming. Telegram may still normalize characters such as tabs.
+
+An explicit Telegram formatting rejection retries that chunk as plain text.
+An explicit rate-limit rejection can retry the same chunk after the
+requested delay, with at most two rate-limit retries and ten seconds of
+waiting per reply. Other delivery failures stop the reply, and successful
+chunks are never resent.
+
 The adapter reserves one slot for the entire installation. Busy requests are
 rejected immediately. Each accepted prompt starts a fresh Pi 1.8.0 process
 using native JSON Lines RPC on stdin and stdout. Pi writes the transcript.

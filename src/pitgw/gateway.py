@@ -4,9 +4,12 @@ import asyncio
 import logging
 import time
 from collections import defaultdict, deque
+from datetime import timedelta
 from typing import cast
 
-from telegram import Message, Update
+from telegram import LinkPreviewOptions, Message, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 from pitgw.config.credentials import Credential
@@ -17,6 +20,7 @@ from pitgw.policy import Method
 from pitgw.protocol.schema import Admission, StatusResult
 from pitgw.sessions.database import Database
 from pitgw.sessions.models import RegistryError
+from pitgw.telegram_format import render_reply
 
 _HELP = (
     "Send text to Pi. Use /status, /cancel or /new. "
@@ -35,6 +39,9 @@ _ERRORS = {
 }
 _RETENTION = 7 * 86400
 _LOG = logging.getLogger(__name__)
+_NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+_RATE_RETRIES = 2
+_RATE_WAIT_SECONDS = 10.0
 
 
 class Gateway:
@@ -201,12 +208,11 @@ class Gateway:
             text = _UNCERTAIN
         else:
             data = event["data"]
+            if data["outcome"] == "succeeded" and not replaced:
+                await _deliver_answer(message, data.get("text", ""))
+                return
             if data["outcome"] == "succeeded":
-                text = (
-                    "New conversation started. Previous history was preserved."
-                    if replaced
-                    else data.get("text") or "Pi completed without a text reply."
-                )
+                text = "New conversation started. Previous history was preserved."
             elif data["outcome"] == "cancelled":
                 text = "Operation cancelled."
             else:
@@ -214,7 +220,7 @@ class Gateway:
                     "No response could be confirmed. Use /status before trying again."
                 )
         try:
-            await message.reply_text(_bound(text))
+            await message.reply_text(text, link_preview_options=_NO_PREVIEW)
         except Exception:
             _LOG.warning("Telegram reply delivery failed")
 
@@ -227,6 +233,41 @@ class Gateway:
             await self.disconnect(self.client)
 
 
+async def _deliver_answer(message: Message, text: str) -> None:
+    retries, wait_remaining = _RATE_RETRIES, _RATE_WAIT_SECONDS
+    try:
+        for chunk in render_reply(text):
+            body = chunk.html
+            mode: ParseMode | None = ParseMode.HTML
+            while True:
+                try:
+                    await message.reply_text(
+                        body,
+                        parse_mode=mode,
+                        link_preview_options=_NO_PREVIEW,
+                    )
+                    break
+                except BadRequest as error:
+                    if mode is None or not error.message.casefold().startswith(
+                        "can't parse entities:"
+                    ):
+                        raise
+                    # Telegram explicitly rejected this chunk, so retry it as text.
+                    body, mode = chunk.text, None
+                except RetryAfter as error:
+                    delay = error.retry_after
+                    seconds = (
+                        delay.total_seconds() if isinstance(delay, timedelta) else delay
+                    )
+                    if not retries or not 0 <= seconds <= wait_remaining:
+                        raise
+                    retries -= 1
+                    wait_remaining -= seconds
+                    await asyncio.sleep(seconds)
+    except Exception:
+        _LOG.warning("Telegram reply delivery failed")
+
+
 def _status_text(status: StatusResult) -> str:
     if status["session_state"] == "recovery_required":
         return _RECOVERY
@@ -237,13 +278,6 @@ def _status_text(status: StatusResult) -> str:
             else "Pi is working on your request."
         )
     return "You have no active operation. Earlier replies cannot be recovered here."
-
-
-def _bound(text: str) -> str:
-    units = text.encode("utf-16-le")
-    return (
-        text if len(units) <= 8192 else units[:8000].decode("utf-16-le", "ignore") + "…"
-    )
 
 
 def run_gateway(config: GatewayConfig, credential: Credential) -> None:

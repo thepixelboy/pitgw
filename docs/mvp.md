@@ -3,8 +3,9 @@
 The functional MVP accepts text in private Telegram chats from explicitly
 authorized users. It supports `/start`, `/help`, `/status`, `/cancel` and
 `/new`. It submits text through the adapter to a fresh Pi process and
-delivers one bounded plain-text reply. Each user has independent persistent
-history. The entire installation has one active operation and no queue.
+delivers a Markdown-formatted Telegram reply in one or more bounded messages.
+Each user has independent persistent history. The entire installation has one
+active operation and no queue.
 
 The initial supported deployment has two Python services, separate Unix
 accounts, authenticated local IPC and systemd. Tools and extensions are
