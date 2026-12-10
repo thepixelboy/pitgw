@@ -308,6 +308,12 @@ working directory, pipes and lifecycle behavior. Static validation and
 `--check-config` never execute the wrapper or Pi. Validate the installed
 version and its profile separately before enabling real traffic.
 
+Phase 2C.2 takes the delegated cgroup path, supervisor leaf, finite
+task budget and protected qualification record through the internal
+supervisor interface. Production operation wiring and its configuration
+entry point follow later. Static inspection does not load policy, launch
+a child, or qualify a deployment. See the [supervisor inputs](process-supervisor.md).
+
 ### 5.3 RPC security policy
 
 | Setting | Default | Description |

@@ -10,7 +10,7 @@ independently of IPC, Telegram and native Pi subprocesses.
 Use an existing, canonical, adapter-owned private directory for
 `storage.database_path`, separate from `pi.session_directory`. Use a
 local filesystem with SQLite locking and directory sync support. The
-database uses schema version 2 and the PiTGW SQLite application ID. Its
+database uses schema version 3 and the PiTGW SQLite application ID. Its
 four tables hold opaque owner storage identities, the committed and
 pending session slots, one durable operation slot per user, and the
 latest terminal summary per user. Writes under `BEGIN IMMEDIATE`
@@ -107,7 +107,8 @@ execution profile and filesystem before enabling real restores.
   launch or execution and verifying that it is empty. Neither a claim,
   elapsed time, missing PID nor SQLite state establishes cleanup. The
   registry keeps capacity charged while containment is unresolved.
-  Phase 2C selects and verifies the containment mechanism.
+  The [Phase 2C.2 supervisor](process-supervisor.md) implements the delegated
+  cgroups v2 boundary. Deployment qualification remains separate.
 - `SupervisorEvidence` is an injected verifier for exclusive service
   ownership, concrete child registration, containment cleanup and
   unaffected-session receipts. Without a verifier, launch authorization

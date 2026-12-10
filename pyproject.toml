@@ -1,6 +1,6 @@
 [build-system]
-requires = ["uv_build==0.13.13"]
-build-backend = "uv_build"
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "pitgw"
@@ -33,11 +33,14 @@ dev = [
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     "ruff==0.17.6",
-    "uv_build==0.13.13",
+    "setuptools==84.2.1",
 ]
 
 [tool.uv]
 required-version = ">=0.13.5,<0.14"
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers --cov=pitgw --cov-report=term-missing"

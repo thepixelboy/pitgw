@@ -299,6 +299,13 @@ The outcome of an interrupted operation must be treated as potentially unknown.
 
 Cancellation does not guarantee rollback of completed tool actions.
 
+The approved backend uses one delegated cgroups v2 leaf per
+operation, atomic placement and a pidfd for the direct child. The
+[Phase 2C.2 supervisor](process-supervisor.md) implements that
+boundary. Native RPC and production operation coordination follow
+in separate phases. Systemd can provision the delegation. Direct and
+unprivileged LXC operation require the same verified guarantees.
+
 ## 11. Persistence
 
 SQLite is used for lightweight local persistence.

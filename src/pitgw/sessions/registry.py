@@ -39,6 +39,7 @@ from pitgw.sessions.models import (
     Association,
     ChildInstance,
     ChildIntent,
+    Containment,
     Identity,
     LaunchPlan,
     NativeObservation,
@@ -159,6 +160,31 @@ def _operation_owner(conn: sqlite3.Connection, op: Row) -> Row:
 def _same_child(op: Row, child: ChildInstance) -> None:
     if _instance(op) != child:
         raise Rejected("stale_operation")
+
+
+def _scope(row: Row) -> Containment:
+    child = ChildInstance(
+        OperationKey(row["user_id"], _uuid(row["op_id"]), row["admission_gen"]),
+        _uuid(row["session_gen"]),
+        _uuid(row["scope_id"]),
+        _uuid(row["instance_id"]),
+    )
+    leaf = None if row["leaf_dev"] is None else _id(row, "leaf")
+    return Containment(child, row["anchor"], leaf, bool(row["cleaned"]))
+
+
+def _recorded_scope(
+    conn: sqlite3.Connection, child: ChildInstance
+) -> Containment | None:
+    row = conn.execute(
+        "SELECT * FROM containment WHERE scope_id=?", (child.containment_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    scope = _scope(row)
+    if scope.child != child:
+        raise Rejected("stale_operation")
+    return scope
 
 
 def _live_child(op: Row, child: ChildInstance) -> None:
@@ -728,7 +754,12 @@ class SessionRegistry:
                 path / proof.name if proof.file is not None and proof.name else None
             )
             yield LaunchPlan(
-                path, self.cwd, restore, session["slot"] == "candidate", child
+                path,
+                self.cwd,
+                restore,
+                session["slot"] == "candidate",
+                child,
+                _id(session, "cwd"),
             )
             self._verify_prepared(owner, session, proof)
 
@@ -747,6 +778,109 @@ class SessionRegistry:
                 raise Rejected("stale_operation")
             conn.execute(
                 "UPDATE operations SET started=1 WHERE user_id=?", (op["user_id"],)
+            )
+
+    def reserve_scope(self, child: ChildInstance, anchor: str) -> Containment:
+        """Record the owned name before creating the kernel scope."""
+        if not anchor or len(anchor) > 8192:
+            raise RegistryError("invalid containment anchor")
+        with self._db.transaction(write=True) as conn:
+            op = _active(conn, child.operation)
+            _same_child(op, child)
+            if op["started"] or op["cleaned"] or op["recovering"] or op["cancelled"]:
+                raise Rejected("stale_operation")
+            conn.execute(
+                """INSERT INTO containment
+                   (scope_id, user_id, op_id, admission_gen, session_gen,
+                    instance_id, anchor)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    child.containment_id,
+                    child.operation.user_id,
+                    child.operation.operation_id,
+                    child.operation.admission_generation,
+                    child.session_generation,
+                    child.instance_id,
+                    anchor,
+                ),
+            )
+        return Containment(child, anchor, None, False)
+
+    def arm_scope(self, scope: Containment, leaf: Identity) -> Containment:
+        """Commit an exclusive, verified leaf before external execution is possible."""
+        child = scope.child
+        with self._db.transaction(write=True) as conn:
+            op = _active(conn, child.operation)
+            _same_child(op, child)
+            if (
+                op["recovering"]
+                or op["cleaned"]
+                or op["started"]
+                or scope.leaf is not None
+                or scope.cleaned
+                or _recorded_scope(conn, child) != scope
+            ):
+                raise Rejected("stale_operation")
+            conn.execute(
+                "UPDATE containment SET leaf_dev=?, leaf_ino=? WHERE scope_id=?",
+                (*leaf, child.containment_id),
+            )
+        return Containment(child, scope.anchor, leaf, False)
+
+    def placement_permitted(self, child: ChildInstance) -> bool:
+        """Check cancellation before cloning. Gate release has a separate fence."""
+        with self._db.transaction() as conn:
+            op = _active(conn, child.operation)
+            _same_child(op, child)
+            return not (op["cancelled"] or op["recovering"] or op["cleaned"])
+
+    def verify_gated_storage(self, child: ChildInstance) -> None:
+        """Recheck inspected metadata before a gated child can open the transcript."""
+        with self._db.transaction() as conn:
+            op = _active(conn, child.operation)
+            _same_child(op, child)
+            owner = _operation_owner(conn, op)
+            session = self._launch_session(_view(conn, child.operation.user_id), op)
+        with self._storage(owner, session) as folder:
+            self._verify_launch_stamps(folder, owner, session, op)
+
+    def scopes(self) -> tuple[Containment, ...]:
+        with self._db.transaction() as conn:
+            return tuple(
+                _scope(row) for row in conn.execute("SELECT * FROM containment")
+            )
+
+    @contextmanager
+    def child_release(self, child: ChildInstance) -> Iterator[None]:
+        """Order a single nonblocking gate write against durable cancellation."""
+        with self._db.transaction(write=True) as conn:
+            op = _active(conn, child.operation)
+            _same_child(op, child)
+            scope = _recorded_scope(conn, child)
+            if (
+                not op["started"]
+                or op["cleaned"]
+                or op["cancelled"]
+                or op["recovering"]
+                or scope is None
+                or scope.leaf is None
+                or scope.cleaned
+            ):
+                raise Rejected("stale_operation")
+            yield
+
+    def scope(self, child: ChildInstance) -> Containment | None:
+        with self._db.transaction() as conn:
+            return _recorded_scope(conn, child)
+
+    def forget_scope(self, scope: Containment) -> None:
+        """Retire the removal record after a verified empty scope was removed."""
+        with self._db.transaction(write=True) as conn:
+            if not scope.cleaned or _recorded_scope(conn, scope.child) != scope:
+                raise Rejected("stale_operation")
+            conn.execute(
+                "DELETE FROM containment WHERE scope_id=?",
+                (scope.child.containment_id,),
             )
 
     def request_observation(
@@ -965,6 +1099,14 @@ class SessionRegistry:
             conn.execute(
                 "UPDATE operations SET cleaned=1 WHERE user_id=?", (op["user_id"],)
             )
+            scope = _recorded_scope(conn, child)
+            if scope is not None:
+                if scope.cleaned:
+                    raise Rejected("stale_operation")
+                conn.execute(
+                    "UPDATE containment SET cleaned=1 WHERE scope_id=?",
+                    (child.containment_id,),
+                )
 
     @staticmethod
     def _pending_cleanup(conn: sqlite3.Connection, op: Row) -> Terminal:

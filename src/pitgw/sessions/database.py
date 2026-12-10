@@ -15,10 +15,10 @@ from pitgw.sessions.files import (
 )
 from pitgw.sessions.models import Identity, RegistryBusy, RegistryError, UnsafeStorage
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _APPLICATION_ID = 0x50495447
 _BUSY_SECONDS = 0.25
-_SCHEMA = (
+_VERSION_2 = (
     """CREATE TABLE owners (
         user_id INTEGER PRIMARY KEY CHECK(user_id BETWEEN 1 AND 9007199254740991),
         storage_id TEXT NOT NULL UNIQUE,
@@ -122,6 +122,20 @@ _SCHEMA = (
         )
     )""",
 )
+_SCOPE_SCHEMA = """CREATE TABLE containment (
+    scope_id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES owners(user_id),
+    op_id TEXT NOT NULL,
+    admission_gen TEXT,
+    session_gen TEXT NOT NULL,
+    instance_id TEXT NOT NULL UNIQUE,
+    anchor TEXT NOT NULL,
+    leaf_dev TEXT,
+    leaf_ino TEXT,
+    cleaned INTEGER NOT NULL DEFAULT 0 CHECK(cleaned IN (0, 1)),
+    CHECK((leaf_dev IS NULL) = (leaf_ino IS NULL))
+)"""
+_SCHEMA = (*_VERSION_2, _SCOPE_SCHEMA)
 
 
 def _safe_file(info: os.stat_result) -> bool:
@@ -160,7 +174,14 @@ class Database:
             with directory(self.path.parent, private=True) as parent:
                 self._parent_id = identity(os.fstat(parent))
                 created, self._identity = self._open(parent, may_initialize)
-                with self.transaction(write=created, _initialize=created) as conn:
+                legacy = False
+                if not created:
+                    with self.transaction(_initialize=True) as conn:
+                        legacy = conn.execute("PRAGMA user_version").fetchone()[0] == 2
+                # The schema check and any upgrade share a write fence.
+                with self.transaction(
+                    write=created or legacy, _initialize=True
+                ) as conn:
                     self._schema(conn, created)
                 if created:
                     os.fsync(parent)
@@ -258,15 +279,21 @@ class Database:
             for statement in _SCHEMA:
                 conn.execute(statement)
             conn.execute("PRAGMA application_id=1346982983")
-            conn.execute("PRAGMA user_version=2")
+            conn.execute("PRAGMA user_version=3")
             return
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        legacy = version == 2 and (
+            conn.execute("PRAGMA application_id").fetchone()[0] == _APPLICATION_ID
+        )
+        if not legacy:
+            Database._verify_version(conn)
         actual = {
             row[0]
             for row in conn.execute(
                 "SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"
             )
         }
-        if actual != set(_SCHEMA):
+        if actual != set(_VERSION_2 if legacy else _SCHEMA):
             raise RegistryError(
                 "session database schema does not match the supported version"
             )
@@ -275,6 +302,16 @@ class Database:
             or conn.execute("PRAGMA foreign_key_check").fetchone() is not None
         ):
             raise RegistryError("session database failed its integrity check")
+        if legacy:
+            if conn.execute(
+                "SELECT 1 FROM operations "
+                "WHERE instance_id IS NOT NULL AND cleaned=0 LIMIT 1"
+            ).fetchone():
+                raise RegistryError(
+                    "preserve the version 2 registry with unresolved launch for review"
+                )
+            conn.execute(_SCOPE_SCHEMA)
+            conn.execute("PRAGMA user_version=3")
 
     @staticmethod
     def _verify_version(conn: sqlite3.Connection) -> None:

@@ -346,6 +346,15 @@ Pi subprocesses must inherit only the environment required by the configured dep
 
 Subprocess diagnostics must be treated as potentially sensitive.
 
+The workload requires verified control-plane separation before exec.
+The initial deployment profile pairs enforcing AppArmor with workload-
+only seccomp. This is a qualified deployment policy requirement.
+A different mechanism, including SELinux, needs separate qualification.
+The shared adapter/workload UID does not grant workload access to
+cgroup management or adapter metadata. Preserve host policy and
+quarantine scopes when containment evidence is incomplete. See the
+[process supervisor](process-supervisor.md#reference-enforcement-and-qualification).
+
 ## 13. Session security
 
 Every authorized Telegram user must have an independent conversational session.

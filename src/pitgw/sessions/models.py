@@ -63,6 +63,16 @@ class ChildInstance:
 
 
 @dataclass(frozen=True)
+class Containment:
+    """Durable operation binding. An absent leaf denotes an unarmed reservation."""
+
+    child: ChildInstance
+    anchor: str
+    leaf: Identity | None
+    cleaned: bool
+
+
+@dataclass(frozen=True)
 class NativeRequest:
     child: ChildInstance
     request_id: str
@@ -103,6 +113,7 @@ class LaunchPlan:
     restore_path: Path | None
     fresh_replacement: bool
     child: ChildInstance
+    cwd_identity: Identity
 
 
 @dataclass(frozen=True)

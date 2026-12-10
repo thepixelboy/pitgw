@@ -19,6 +19,11 @@ The implementation must be suitable for public open-source distribution and must
 
 Development may take place on other operating systems, but Linux is the initial supported production platform.
 
+The approved containment architecture targets Linux 5.14 or newer
+on x86_64 and aarch64 with standard CPython 3.12–3.14. A delegated
+cgroups v2 hierarchy and independently qualified workload separation
+are prerequisites for native execution. See [process supervision](process-supervisor.md).
+
 ## 3. Deliverables
 
 The MVP must provide:

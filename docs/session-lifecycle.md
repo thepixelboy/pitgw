@@ -310,6 +310,11 @@ remains unresolved, keep mutation blocked. Orphan transcript retention
 policy remains for later review. The gateway uses IPC status and never
 resends the interrupted request.
 
+The supervisor records the scope binding before atomic placement
+and commits cleanup and the scope-removal marker together. It reserves
+global capacity until cleanup is verified. For the worker and evidence
+interfaces see the [process supervisor](process-supervisor.md#ownership-and-lifecycle).
+
 ## Verification before real Pi traffic
 
 Use a simulated child to test admission/cancellation races, stale

@@ -144,7 +144,7 @@ def test_schema_permissions_and_reopened_metadata(
         assert private.stat().st_mode & 0o777 == 0o700
     assert not list(paths.database.parent.glob("*-journal"))
     with closing(sqlite3.connect(paths.database)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (3,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         dump = "\n".join(conn.iterdump())
     assert SYNTHETIC_TEXT not in dump

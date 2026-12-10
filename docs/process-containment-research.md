@@ -1,5 +1,8 @@
 # Phase 2C.1 process containment research
 
+This document records the design review. The subsequent approval and
+implementation status are summarized in the [Phase 2C.2 supervisor guide](process-supervisor.md).
+
 **Approved containment direction.** Use one Linux cgroups v2 backend for
 `pitgw-rpc` in the MVP. Create a dedicated domain leaf for each operation
 and use atomic child placement, a pidfd for the direct child, and
