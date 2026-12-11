@@ -457,9 +457,10 @@ PY
 start_services() {
     local i pid restarts ready
     started_adapter=
+    # Recovery calls this from EXIT, where bare return can use the trap's status.
     if [[ $adapter_state_before == inactive ]]; then
         require_stopped
-        return
+        return "$?"
     fi
     systemctl start "$ADAPTER" >/dev/null 2>&1 || return 1
     started_adapter=$(adapter_invocation) || return 1
@@ -478,7 +479,7 @@ start_services() {
     if [[ $gateway_state_before == inactive ]]; then
         [[ $(stable_service_state "$GATEWAY") == inactive ]] &&
             verify_started_adapter
-        return
+        return "$?"
     fi
     restarts=$(systemctl show -p NRestarts --value "$GATEWAY") || return 1
     verify_started_adapter || return 1

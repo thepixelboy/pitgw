@@ -28,7 +28,7 @@ def _run(
     fail_unit: str = _GATEWAY,
     failed_cgroup: str = "absent",
     adapter_fault: tuple[str, str, str] | None = None,
-    fail_install: bool = False,
+    install_failure_status: int = 0,
     busy: bool = False,
     adopt: bool = False,
     services: tuple[str, str] | None = None,
@@ -137,7 +137,7 @@ systemctl() {
                 if [[ $state == active ]]; then pid=42; fi
                 printf 'ActiveState=%s\nMainPID=%s\nInvocationID=%s\n' \
                     "$state" "$pid" "$invocation"
-                return
+                return 0
             fi
             case $3 in
                 ActiveState) printf '%s\n' "$state" ;;
@@ -221,7 +221,10 @@ runuser() {
 sleep() { if [[ $1 == 3 ]]; then change_adapter settling; fi; }
 install_env() {
     mkdir "$1"
-    [[ $TEST_FAIL_INSTALL == 0 ]] || die 'Synthetic installation failure.'
+    if ((TEST_INSTALL_FAILURE_STATUS)); then
+        printf '%s\n' 'Synthetic installation failure.' >&2
+        exit "$TEST_INSTALL_FAILURE_STATUS"
+    fi
     printf 'pitgw-bundle-v1\n%s\ngate=1\n' "$TEST_NEW" >"$1/.pitgw-install"
 }
 mv() {
@@ -250,7 +253,7 @@ new_adapter_invocation
             "TEST_FAIL_UNIT": fail_unit,
             "TEST_FAILED_CGROUP": failed_cgroup,
             "TEST_ADAPTER_FAULT": " ".join(adapter_fault or ()),
-            "TEST_FAIL_INSTALL": str(int(fail_install)),
+            "TEST_INSTALL_FAILURE_STATUS": str(install_failure_status),
             "TEST_LOSE_ROTATED_MARKER": str(int(lose_rotated_marker)),
         },
         check=False,
@@ -577,7 +580,7 @@ def test_unstable_runtime_state_is_rejected_before_stopping(
 def test_install_failure_removes_partial_environment_and_restores_slots(
     deployed: Path,
 ) -> None:
-    result = _run(deployed, "update", fail_install=True)
+    result = _run(deployed, "update", install_failure_status=1)
     assert result.returncode == 1
     assert "Synthetic installation failure" in result.stderr
     assert _commit(deployed / "live") == _OLD
@@ -585,6 +588,33 @@ def test_install_failure_removes_partial_environment_and_restores_slots(
     assert (deployed / "events").read_text().splitlines()[-1] == (
         f"start {_GATEWAY} {_OLD}"
     )
+
+
+@pytest.mark.parametrize("adapter_state", ["active", "inactive"])
+def test_exit_trap_recovery_preserves_original_failure_status(
+    deployed: Path, adapter_state: str
+) -> None:
+    result = _run(
+        deployed,
+        "update",
+        install_failure_status=23,
+        services=(adapter_state, "inactive"),
+    )
+
+    assert result.returncode == 23, result.stderr
+    assert "Restoring the previous installation" in result.stderr
+    assert "Automatic recovery failed" not in result.stderr
+    assert not (deployed / "work").exists()
+    assert _commit(deployed / "live") == _OLD
+    assert _commit(deployed / "previous") == _OLDER
+    assert (deployed / _ADAPTER).read_text() == adapter_state
+    assert (deployed / _GATEWAY).read_text() == "inactive"
+    events = (deployed / "events").read_text().splitlines()
+    startup = [line for line in events if line.startswith(("start ", "probe "))]
+    if adapter_state == "active":
+        assert startup == [f"start {_ADAPTER} {_OLD}", "probe adapter"]
+    else:
+        assert startup == []
 
 
 def test_legacy_adoption_requires_stopped_units(deployed: Path) -> None:
