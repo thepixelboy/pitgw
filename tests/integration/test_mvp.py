@@ -92,6 +92,7 @@ async def test_gateway_prompt_delivery_restore_and_replacement(
     )
     bot = MagicMock(spec=Bot)
     bot.send_message = AsyncMock()
+    bot.send_chat_action = AsyncMock()
     ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
     ctx.bot.username = "test_bot"
 
@@ -120,8 +121,12 @@ async def test_gateway_prompt_delivery_restore_and_replacement(
         try:
             await send(1, 999, "unauthorized")
             assert not bot.send_message.await_count
+            bot.send_chat_action.assert_not_awaited()
             await send(2, 10, "Synthetic prompt")
             assert bot.send_message.call_args.kwargs["text"] == "Synthetic answer."
+            bot.send_chat_action.assert_awaited_once()
+            assert bot.send_chat_action.await_args.kwargs["chat_id"] == 10
+            assert bot.send_chat_action.await_args.kwargs["action"] == "typing"
             first = adapter.sessions.get(10)
             assert first is not None and first.filename is not None
             previous = transcripts / first.generation / first.filename
@@ -135,7 +140,9 @@ async def test_gateway_prompt_delivery_restore_and_replacement(
             assert other is not None and other.generation != first.generation
             assert len(previous.read_text().splitlines()) == 3
             previous.write_text("invalid history")
+            bot.send_chat_action.reset_mock()
             await send(5, 10, "/new@test_bot")
+            bot.send_chat_action.assert_not_awaited()
             assert "New conversation" in bot.send_message.call_args.kwargs["text"]
             assert previous.read_text() == "invalid history"
             for db in (bot_db, Path(config.storage.database_path)):
@@ -411,7 +418,7 @@ async def test_abort_waits_for_evidence_before_closing_stdin(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", ["busy", "rate-limit"])
+@pytest.mark.parametrize("rejection", ["busy", "adapter-busy", "rate-limit"])
 async def test_rejected_telegram_update_is_not_run_after_redelivery(
     config: AdapterConfig,
     workspace: Path,
@@ -429,6 +436,7 @@ async def test_rejected_telegram_update_is_not_run_after_redelivery(
     first = Gateway(settings)
     bot = MagicMock(spec=Bot)
     bot.send_message = AsyncMock()
+    bot.send_chat_action = AsyncMock()
     ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
     ctx.bot.username = "test_bot"
 
@@ -455,12 +463,23 @@ async def test_rejected_telegram_update_is_not_run_after_redelivery(
         task = asyncio.create_task(hold_delivery())
         first.deliveries.add(task)
         expected = "Nothing was queued"
+    elif rejection == "adapter-busy":
+        client = MagicMock()
+        client.request = AsyncMock(
+            side_effect=[
+                {"ok": True, "result": {"session_generation": None}},
+                {"ok": False, "error": {"code": "busy"}},
+            ]
+        )
+        monkeypatch.setattr(first, "get_client", AsyncMock(return_value=client))
+        expected = "Pi is busy. Nothing was queued."
     else:
         assert not first.over_limit(10)
         expected = "Rate limit reached"
     try:
         await first.update(update(42), ctx)
         assert expected in bot.send_message.call_args.kwargs["text"]
+        bot.send_chat_action.assert_not_awaited()
     finally:
         await first.shutdown(None)
     bot.send_message.reset_mock()

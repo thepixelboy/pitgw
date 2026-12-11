@@ -8,8 +8,8 @@ from datetime import timedelta
 from typing import cast
 
 from telegram import LinkPreviewOptions, Message, Update
-from telegram.constants import ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 from pitgw.config.credentials import Credential
@@ -42,6 +42,7 @@ _LOG = logging.getLogger(__name__)
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 _RATE_RETRIES = 2
 _RATE_WAIT_SECONDS = 10.0
+_TYPING_INTERVAL = 4.0
 
 
 class Gateway:
@@ -50,6 +51,8 @@ class Gateway:
         self.db = Database(config.storage.database_path, lambda: True)
         self.client: UnixClient | None = None
         self.deliveries: set[asyncio.Task[None]] = set()
+        self.typing: tuple[str, asyncio.Task[None]] | None = None
+        self.typing_retry_at = 0.0
         self.recent: dict[int, deque[float]] = defaultdict(deque)
 
     def fresh_update(self, update_id: int) -> bool:
@@ -150,6 +153,11 @@ class Gateway:
                     },
                 )
                 if response["ok"]:
+                    if (
+                        self.typing is not None
+                        and self.typing[0] == active["operation_id"]
+                    ):
+                        self.typing[1].cancel()
                     await message.reply_text(
                         "Cancellation requested. Wait for /status before retrying."
                     )
@@ -196,7 +204,14 @@ class Gateway:
     async def deliver(
         self, client: UnixClient, message: Message, operation: str, *, replaced: bool
     ) -> None:
+        typing = None
+        if not replaced:
+            typing = asyncio.create_task(self.refresh_typing(message))
+            self.typing = (operation, typing)
         try:
+            if typing is not None:
+                # Start the first action even if completion is already buffered.
+                await asyncio.sleep(0)
             while True:
                 event = await client.next_event()
                 if event["operation_id"] != operation:
@@ -204,6 +219,14 @@ class Gateway:
                 if event["event"] == "operation_finished":
                     break
         except OSError:
+            event = None
+        finally:
+            if typing is not None:
+                self.typing = None
+                if not typing.cancelling():
+                    typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
+        if event is None:
             await self.disconnect(client)
             text = _UNCERTAIN
         else:
@@ -224,6 +247,21 @@ class Gateway:
         except Exception:
             _LOG.warning("Telegram reply delivery failed")
 
+    async def refresh_typing(self, message: Message) -> None:
+        while True:
+            delay = self.typing_retry_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            interval = _TYPING_INTERVAL
+            try:
+                await message.reply_chat_action(ChatAction.TYPING)
+            except RetryAfter as error:
+                interval = max(interval, _retry_seconds(error))
+                self.typing_retry_at = time.monotonic() + interval
+            except TelegramError:
+                pass
+            await asyncio.sleep(interval)
+
     async def shutdown(self, app: object) -> None:
         tasks = tuple(self.deliveries)
         for task in tasks:
@@ -231,6 +269,11 @@ class Gateway:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.client is not None:
             await self.disconnect(self.client)
+
+
+def _retry_seconds(error: RetryAfter) -> float:
+    delay = error.retry_after
+    return delay.total_seconds() if isinstance(delay, timedelta) else delay
 
 
 async def _deliver_answer(message: Message, text: str) -> None:
@@ -255,10 +298,7 @@ async def _deliver_answer(message: Message, text: str) -> None:
                     # Telegram explicitly rejected this chunk, so retry it as text.
                     body, mode = chunk.text, None
                 except RetryAfter as error:
-                    delay = error.retry_after
-                    seconds = (
-                        delay.total_seconds() if isinstance(delay, timedelta) else delay
-                    )
+                    seconds = _retry_seconds(error)
                     if not retries or not 0 <= seconds <= wait_remaining:
                         raise
                     retries -= 1

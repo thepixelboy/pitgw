@@ -7,6 +7,18 @@ unprivileged Unix users. A shared IPC group grants access to the Unix socket.
 Each endpoint checks its peer UID with Linux `SO_PEERCRED` before exchanging
 application data. See [the protocol](protocol.md).
 
+The gateway sends `sendChatAction` with `typing` as soon as the adapter
+admits a prompt, then refreshes it about every four seconds while awaiting
+the result. It stops on accepted cancellation, completion, failure,
+disconnection or shutdown. The indicator applies only to admitted prompts.
+
+Typing is best effort. Telegram can clear the indicator when a bot message
+arrives, and the last action expires after at most five seconds. A fast
+reply may arrive before the indicator is visible. Reply delivery proceeds
+independently of typing failures. Telegram's `retry_after` can delay later
+typing actions, including the first action for another prompt.
+See [Telegram's `sendChatAction` documentation](https://core.telegram.org/bots/api#sendchataction).
+
 The gateway renders assistant Markdown as escaped Telegram HTML, accepts
 HTTP(S) links and disables previews. It retains at most 48 KiB of text plus
 tag bytes during rendering and sends at most 48 KiB of HTML in 12 messages
