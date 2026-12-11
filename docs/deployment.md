@@ -353,13 +353,14 @@ that the running adapter opened the same lock file. This requires the
 adapter identity to be able to inspect its service process's descriptors
 through `/proc`. If local security policy blocks this check, keep the
 policy enabled and stop both services cleanly during an idle maintenance
-window before updating.
+window before updating. Start the intended services yourself after the
+update if you stopped them for maintenance.
 
 For a managed installation running an adopted version that predates
 maintenance locking, schedule an idle maintenance window. Wait for active
 operations and Telegram reply delivery to finish before starting the update.
-Ask authorized users to avoid prompts and session resets until both services
-restart. The older adapter can accept work until shutdown, which may
+Ask authorized users to avoid prompts and session resets until maintenance
+is complete. The older adapter can accept work until shutdown, which may
 interrupt an operation. The same update command stages packages and checks
 compatibility before stopping both services itself.
 
@@ -373,6 +374,10 @@ existing environment and keeps its service accounts and configuration.
 ```sh
 bash ./update.sh "$PWD" --adopt-stopped FULL_PREVIOUS_COMMIT_ID
 ```
+
+Both units stay stopped after adoption. Follow [Start and check both
+services](#start-and-check-both-services) when you are ready to start
+them.
 
 ### Roll back a managed installation
 
@@ -391,17 +396,36 @@ rollback. When updating again after rollback, follow the applicable
 The scripts retain a single previous environment and record full commit
 IDs. An occupied `/opt/pitgw.previous` must carry a managed rollback
 marker matching its commit. Use a separate path for manual backups.
-Updates and rollbacks retain service enablement, TOML files, credentials,
-databases, transcripts and the Pi wrapper.
+Updates and rollbacks retain TOML files, credentials, databases,
+transcripts and the Pi wrapper.
 
-After a swap, the scripts authenticate a connection to the adapter's
-actual socket before starting the gateway. They check systemd liveness
-and restart count during startup. Verify reply delivery and conversation
-persistence from an authorized private chat. A failed update attempts to
-restore the previous environment and restart it. If automatic recovery
-fails, keep the reported recovery directory for inspection. After abrupt
-host loss or SIGKILL during a swap, inspect `/opt/.pitgw-deploy.*` and
+The scripts record both units' runtime activity under the maintenance lock
+just before stopping them. Only units that were active restart after the
+swap. For example, an adapter-only installation keeps its gateway stopped.
+Boot enablement is independent. A stopped enabled unit stays stopped and
+enabled, and a running disabled unit restarts and stays disabled. The
+scripts reject transitional states, pending service jobs, and a running
+gateway with a stopped adapter. Wait for the units to settle before
+retrying, and avoid changing service state during maintenance.
+
+When restoring an active adapter, the scripts authenticate a connection
+to its actual socket and check that the same systemd invocation remains
+active through startup. For versions with maintenance locking, the same
+invocation must also hold the adapter's lock file descriptor. If the
+gateway was active, it starts after those checks and is checked for
+liveness and unexpected restarts. When both units are
+running, verify reply delivery and conversation persistence from an
+authorized private chat. Automatic recovery after a failed swap uses the
+same runtime snapshot when restoring the original environment. Before
+swapping back, it checks that both services have stopped, including any
+unit left in a failed state and any processes in descendant cgroups.
+If recovery fails, keep the reported recovery directory for inspection.
+After abrupt host loss or SIGKILL during a swap, inspect `/opt/.pitgw-deploy.*` and
 `/opt/pitgw.previous` before retrying.
+
+When rolling back to a version that predates maintenance locking, a
+startup failure leaves that version installed. The legacy adapter may
+already have admitted work by the time a startup check fails.
 
 ## Manual update for an existing installation
 

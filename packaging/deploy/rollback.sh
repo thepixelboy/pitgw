@@ -18,9 +18,11 @@ verify_compatible "$LIVE" "$PREVIOUS"
 acquire_gate
 if [[ $current_gate == gate=1 ]]; then
     require_live_gate
-else
-    require_stopped || die 'Legacy units must remain stopped during rollback.'
 fi
+capture_service_state
+[[ $current_gate == gate=1 ||
+   ( $adapter_state_before == inactive && $gateway_state_before == inactive ) ]] ||
+    die 'Legacy units must remain stopped during rollback.'
 transaction=2
 stop_services || die 'Could not stop both services cleanly.'
 verify_rollback "$PREVIOUS"
@@ -30,9 +32,12 @@ if [[ $installed_gate == gate=0 ]]; then
     # A legacy gateway can accept work after it starts. Keep the chosen version
     # if startup fails, so recovery cannot silently stop a new legacy operation.
     publish_previous
+    transaction=0
     start_services || die 'Legacy version restored. Check the service journals.'
 else
     start_services || die 'The restored services did not become ready.'
     publish_previous
+    verify_started_adapter || die 'Adapter invocation changed before completing rollback.'
+    transaction=0
 fi
 printf 'Restored PiTGW commit %s.\n' "$installed_commit"
