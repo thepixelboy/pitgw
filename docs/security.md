@@ -13,6 +13,11 @@ explicit environment allowlist. Keep provider credentials in administrator-
 managed Pi configuration and out of the gateway. Keep the bot token out of
 Pi's inherited environment and process arguments.
 
+The gateway validates Markdown image URLs as strings and sends eligible
+HTTPS URLs as text parameters. Telegram handles image resolution and
+fetching. Ordinary link previews stay disabled, including for photo
+fallbacks.
+
 Tools and extensions are disabled by default. When enabled they run with the
 adapter UID and may access its workspace, transcripts and provider
 credentials. They can alter prompts and produce external side effects.

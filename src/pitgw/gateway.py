@@ -276,27 +276,58 @@ def _retry_seconds(error: RetryAfter) -> float:
     return delay.total_seconds() if isinstance(delay, timedelta) else delay
 
 
+async def _send_photo(message: Message, url: str, caption: str) -> None:
+    # PTB's send_photo shortcut also treats strings as possible local paths.
+    # Telegram method names are case-insensitive. Use a spelling without a PTB alias.
+    await message.get_bot().do_api_request(
+        "sendphoto",
+        api_kwargs={
+            "chat_id": message.chat_id,
+            "photo": url,
+            "caption": caption or None,
+            "parse_mode": ParseMode.HTML,
+            "message_thread_id": message.message_thread_id
+            if message.is_topic_message
+            else None,
+            "business_connection_id": message.business_connection_id,
+            "direct_messages_topic_id": (
+                message.direct_messages_topic.topic_id
+                if message.direct_messages_topic
+                else None
+            ),
+        },
+    )
+
+
 async def _deliver_answer(message: Message, text: str) -> None:
     retries, wait_remaining = _RATE_RETRIES, _RATE_WAIT_SECONDS
     try:
         for chunk in render_reply(text):
             body = chunk.html
+            photo = chunk.photo
             mode: ParseMode | None = ParseMode.HTML
             while True:
                 try:
-                    await message.reply_text(
-                        body,
-                        parse_mode=mode,
-                        link_preview_options=_NO_PREVIEW,
-                    )
+                    if photo is not None:
+                        await _send_photo(message, photo, chunk.caption)
+                    else:
+                        await message.reply_text(
+                            body,
+                            parse_mode=mode,
+                            link_preview_options=_NO_PREVIEW,
+                        )
                     break
                 except BadRequest as error:
-                    if mode is None or not error.message.casefold().startswith(
+                    if photo is not None:
+                        # The Bot API rejected the photo, so its slot can carry a link.
+                        photo = None
+                    elif mode is not None and error.message.casefold().startswith(
                         "can't parse entities:"
                     ):
+                        # Telegram explicitly rejected this chunk, so retry it as text.
+                        body, mode = chunk.text, None
+                    else:
                         raise
-                    # Telegram explicitly rejected this chunk, so retry it as text.
-                    body, mode = chunk.text, None
                 except RetryAfter as error:
                     seconds = _retry_seconds(error)
                     if not retries or not 0 <= seconds <= wait_remaining:

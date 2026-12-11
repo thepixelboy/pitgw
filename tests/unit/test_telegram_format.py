@@ -56,7 +56,7 @@ def test_literal_html_and_unsupported_content_are_safe() -> None:
     chunks = list(
         render_reply(
             '<svg onload="bad()"> &lt;b&gt;\n\n'
-            "![alt text](https://example.org/pixel)\n\n"
+            "![alt text](/pixel)\n\n"
             '```py"bad\n</pre><script>\n'
         )
     )
@@ -66,6 +66,107 @@ def test_literal_html_and_unsupported_content_are_safe() -> None:
     assert "&lt;b&gt;" in chunk.html
     assert "alt text" in chunk.html and "pixel" not in chunk.html
     assert "<pre><code>&lt;/pre&gt;&lt;script&gt;\n</code></pre>" in chunk.html
+
+
+def test_images_split_surrounding_markup_and_keep_link_destinations() -> None:
+    [before, image, after] = render_reply(
+        "**before ![A *view* &amp; `detail`](https://example.org/view.jpg) after** "
+        "[more](https://example.org/more)"
+    )
+    check([before, after])
+    assert before.html == "<b>before </b>"
+    assert after.html == '<b> after</b> <a href="https://example.org/more">more</a>'
+    assert image.photo == "https://example.org/view.jpg"
+    assert image.caption == "A view &amp; detail"
+
+    [linked] = render_reply(
+        "[![View](https://example.org/view.jpg)](https://example.org/full)"
+    )
+    assert linked.photo == image.photo
+    assert linked.caption == '<a href="https://example.org/full">View</a>'
+    assert '<a href="https://example.org/view.jpg">Image source</a>' in linked.html
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://example.org/p.png",
+        "//example.org/p.png",
+        "./relative.png",
+        "file:///tmp/p.png",
+        "data:image/png;base64,AAAA",
+        "ftp://example.org/p.png",
+        "https:///p.png",
+        "https://user:pass@example.org/p.png",
+        "https://user%40example.org/p.png",
+        "https://example.org%2fother/p.png",
+        "https://example.org\\other/p.png",
+        "https://example..org/p.png",
+        "https://example.org:65536/p.png",
+        "https://example.org:/p.png",
+        "https://[::1]other/p.png",
+        "https://999.1.1.1/p.png",
+        "https://example.org/" + "x" * 2048,
+    ],
+)
+def test_unsupported_image_sources_are_never_sent_or_linked(target: str) -> None:
+    [chunk] = render_reply(f"![label](<{target}>)")
+    assert chunk.photo is None
+    assert "<a " not in chunk.html
+    assert "label" in chunk.text
+
+
+def test_only_parsed_images_are_sent() -> None:
+    [chunk] = render_reply(
+        "`![code](https://example.org/code.png)` "
+        '<img src="https://example.org/html.png">'
+    )
+    assert chunk.photo is None
+    assert "&lt;img" in chunk.html
+
+
+def test_empty_caption_and_grapheme_safe_caption_limit() -> None:
+    [empty] = render_reply("![](https://example.org/view.jpg)")
+    assert empty.photo is not None and empty.caption == ""
+    assert empty.text == "Image\nhttps://example.org/view.jpg"
+
+    prefix = "🙂" * 510
+    [long] = render_reply(f"![{prefix}👩‍💻tail](https://example.org/view.jpg)")
+    assert long.caption == prefix + "…"
+    assert len(long.caption.encode("utf-16-le")) // 2 <= 1024
+    [exact] = render_reply(f"![{'🙂' * 512}](https://example.org/view.jpg)")
+    assert exact.caption == "🙂" * 512
+
+
+def test_photo_limit_turns_extra_images_into_links() -> None:
+    source = "\n\n".join(f"![view {i}](https://example.org/{i}.jpg)" for i in range(7))
+    *photos, links = render_reply(source)
+    assert [photo.photo for photo in photos] == [
+        f"https://example.org/{i}.jpg" for i in range(5)
+    ]
+    assert links.photo is None
+    assert '<a href="https://example.org/5.jpg">view 5</a>' in links.html
+    assert '<a href="https://example.org/6.jpg">view 6</a>' in links.html
+
+
+def test_photos_share_reply_message_and_byte_budgets() -> None:
+    source = (
+        "\n\n".join(
+            f"{'x' * 1900}\n\n![view {i}](https://example.org/{i}.jpg)"
+            for i in range(7)
+        )
+        + "&" * 14000
+    )
+    chunks = list(render_reply(source))
+    assert len(chunks) == 12
+    assert sum(chunk.photo is not None for chunk in chunks) == 5
+    assert "truncated" in chunks[-1].text
+
+    target = "https://example.org/view.jpg?" + "x&" * 950
+    chunks = list(render_reply(f"![view](<{target}>)\n\n" + "&" * 12000))
+    assert chunks[0].photo == target
+    assert sum(chunk.byte_size() for chunk in chunks) <= 48 * 1024
+    assert "truncated" in chunks[-1].text
 
 
 @pytest.mark.parametrize(

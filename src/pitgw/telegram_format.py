@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from html import escape
+from ipaddress import IPv4Address
 from itertools import accumulate
 from urllib.parse import urlsplit
 
@@ -17,6 +18,8 @@ _MESSAGE_UNITS = 4096
 _HTML_BYTES = 32768
 _REPLY_BYTES = 48 * 1024
 _REPLY_MESSAGES = 12
+_REPLY_PHOTOS = 5
+_CAPTION_UNITS = 1024
 _TRUNCATED = "Response truncated at the Telegram delivery limit."
 _CODE_START = "…\n"
 _CODE_END = "\n…"
@@ -36,12 +39,30 @@ class Run:
     text: str
     tags: tuple[Tag, ...] = ()
     fenced: bool = False
+    photo: str | None = None
 
 
 @dataclass(frozen=True)
 class TelegramChunk:
     html: str
     text: str
+    photo: str | None = None
+    caption: str = ""
+
+    def byte_size(self) -> int:
+        markup_bytes = len(self.html.encode())
+        if self.photo is None:
+            return markup_bytes
+        # Reserve enough bytes for either the photo or its text fallback.
+        return max(
+            len(self.photo.encode()) + len(self.caption.encode()),
+            markup_bytes,
+            len(self.text.encode()),
+        )
+
+
+def _anchor(href: str) -> Tag:
+    return (f'<a href="{escape(href, quote=True)}">', "</a>")
 
 
 def _link_tag(href: object) -> Tag | None:
@@ -57,7 +78,48 @@ def _link_tag(href: object) -> Tag | None:
             return None
     except ValueError:
         return None
-    return (f'<a href="{escape(href, quote=True)}">', "</a>")
+    return _anchor(href)
+
+
+def _image_url(src: object) -> str | None:
+    if (
+        not isinstance(src, str)
+        or len(src) > 2048
+        or re.search(r"[^a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]|%(?![\da-fA-F]{2})", src)
+    ):
+        return None
+    try:
+        url = urlsplit(src)
+        if (
+            url.scheme != "https"
+            or not re.fullmatch(
+                r"(?:\[[\da-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?", url.netloc
+            )
+            or url.port == 0
+            or url.hostname is None
+        ):
+            return None
+        host = url.hostname.removesuffix(".")
+        if not url.netloc.startswith("["):
+            if host.replace(".", "").isdecimal():
+                IPv4Address(host)
+            elif len(host) > 253 or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            ):
+                return None
+    except ValueError:
+        return None
+    return src
+
+
+def _image_alt(node: SyntaxTreeNode) -> str:
+    return "".join(
+        " " if child.type in ("softbreak", "hardbreak") else child.content
+        for child in node.walk(include_self=False)
+        if child.type
+        in ("text", "text_special", "code_inline", "softbreak", "hardbreak")
+    ).strip()
 
 
 def _blocks(node: SyntaxTreeNode, tags: tuple[Tag, ...], depth: int) -> Iterator[Run]:
@@ -82,7 +144,11 @@ def _runs(
             marker = f"{start + index}." if kind == "ordered_list" else "•"
             yield Run(("\n" if index else "") + "  " * depth + marker + " ", tags)
             yield from _runs(item, tags, depth + 1)
-    elif kind in ("text", "text_special", "html_inline", "html_block", "image"):
+    elif kind == "image":
+        alt = _image_alt(node)
+        src = _image_url(node.attrs.get("src"))
+        yield Run(alt if src else alt or "Image", tags, photo=src)
+    elif kind in ("text", "text_special", "html_inline", "html_block"):
         yield Run(node.content, tags)
     elif kind in ("softbreak", "hardbreak", "hr"):
         yield Run("───" if kind == "hr" else "\n", tags)
@@ -116,11 +182,65 @@ def _runs(
             yield Run(f" ({href})", tags)
 
 
-def _bounded_runs(source: Iterator[Run]) -> tuple[list[Run], bool]:
+def _caption(text: str) -> str:
+    if len(text.encode("utf-16-le")) <= 2 * _CAPTION_UNITS:
+        return text
+    end = 0
+    size = 0
+    for cluster in _clusters(text):
+        size += len(cluster.encode("utf-16-le")) // 2
+        if size >= _CAPTION_UNITS:
+            break
+        end += len(cluster)
+    return text[:end] + "…"
+
+
+def _photo_runs(source: Iterator[Run]) -> Iterator[Run | TelegramChunk]:
+    photos = 0
+    for run in source:
+        if run.photo is None:
+            yield run
+            continue
+        link = _anchor(run.photo)
+        enclosing_link = next(
+            (tag for tag in run.tags if tag[0].startswith("<a ")), None
+        )
+        if photos < _REPLY_PHOTOS:
+            alt = _caption(run.text)
+            caption = escape(alt, quote=False)
+            if enclosing_link:
+                opening, closing = enclosing_link
+                caption = f"{opening}{caption or 'Image'}{closing}"
+            opening, closing = link
+            yield TelegramChunk(
+                f"{caption or 'Image'}\n{opening}Image source{closing}",
+                f"{alt or 'Image'}\n{run.photo}",
+                photo=run.photo,
+                caption=caption,
+            )
+            photos += 1
+        elif enclosing_link:
+            yield Run(run.text or "Image", run.tags)
+            yield Run(" (image source)", (link,))
+        else:
+            tags = tuple(tag for tag in run.tags if tag != _QUOTE)
+            yield Run(run.text or "Image", (*tags, link))
+
+
+def _bounded_runs(
+    source: Iterator[Run | TelegramChunk],
+) -> tuple[list[Run | TelegramChunk], bool]:
     """Bound retained text and tag bytes before expanding repeated link targets."""
     remaining = _REPLY_BYTES
-    runs = []
+    runs: list[Run | TelegramChunk] = []
     for run in source:
+        if isinstance(run, TelegramChunk):
+            size = run.byte_size()
+            if size > remaining:
+                return runs, True
+            runs.append(run)
+            remaining -= size
+            continue
         if not run.text:
             continue
         tag_bytes = sum(len(part.encode()) for tag in run.tags for part in tag)
@@ -233,25 +353,14 @@ def _encode_chunk(
     return TelegramChunk("".join(pieces), prefix + plain + suffix)
 
 
-def render_reply(markdown: str) -> Iterator[TelegramChunk]:
-    """Yield a bounded reply in delivery order, reserving room for a notice."""
-    tree = SyntaxTreeNode(_MARKDOWN.parse(markdown))
-    runs, truncated = _bounded_runs(_runs(tree))
+def _text_chunks(runs: list[Run], remaining: int) -> Iterator[TelegramChunk | None]:
     text = "".join(run.text for run in runs)
     fenced = any(run.fenced for run in runs)
-    if not text.strip() and not fenced and not truncated:
-        fallback = Run(
-            markdown if markdown.strip() else "Pi completed without a text reply."
-        )
-        runs, truncated = _bounded_runs(iter((fallback,)))
-        text = "".join(run.text for run in runs)
     ends = list(accumulate(len(run.text) for run in runs))
     boundaries = [0, *accumulate(len(cluster) for cluster in _clusters(text))]
-    remaining = _REPLY_BYTES - len(_TRUNCATED.encode())
-    available = _REPLY_MESSAGES - 1
     visible_limit = _MESSAGE_UNITS - (_MARKER_UNITS if fenced else 0)
     start = 0
-    while start < len(text) and available and remaining > 0:
+    while start < len(text) and remaining > 0:
         end, units = start, 0
         while end < len(text):
             units += 2 if ord(text[end]) > 0xFFFF else 1
@@ -278,8 +387,57 @@ def render_reply(markdown: str) -> Iterator[TelegramChunk]:
             break
         start = end
         if chunk.text:
-            available -= 1
             remaining -= len(chunk.html.encode())
             yield chunk
-    if truncated or start < len(text):
+    if start < len(text):
+        yield None
+
+
+def _sections(
+    runs: list[Run | TelegramChunk],
+) -> Iterator[list[Run] | TelegramChunk]:
+    text = []
+    for run in runs:
+        if isinstance(run, Run):
+            text.append(run)
+        else:
+            if text:
+                yield text
+                text = []
+            yield run
+    if text:
+        yield text
+
+
+def render_reply(markdown: str) -> Iterator[TelegramChunk]:
+    """Yield a bounded reply in delivery order, reserving room for a notice."""
+    tree = SyntaxTreeNode(_MARKDOWN.parse(markdown))
+    runs, truncated = _bounded_runs(_photo_runs(_runs(tree)))
+    if not truncated and not any(
+        isinstance(run, TelegramChunk) or run.text.strip() or run.fenced for run in runs
+    ):
+        fallback = Run(
+            markdown if markdown.strip() else "Pi completed without a text reply."
+        )
+        runs, truncated = _bounded_runs(iter((fallback,)))
+    remaining = _REPLY_BYTES - len(_TRUNCATED.encode())
+    available = _REPLY_MESSAGES - 1
+    for section in _sections(runs):
+        chunks = (
+            _text_chunks(section, remaining)
+            if isinstance(section, list)
+            else (section,)
+        )
+        for chunk in chunks:
+            if chunk is None or not available:
+                yield TelegramChunk(_TRUNCATED, _TRUNCATED)
+                return
+            size = chunk.byte_size()
+            if size > remaining:
+                yield TelegramChunk(_TRUNCATED, _TRUNCATED)
+                return
+            remaining -= size
+            available -= 1
+            yield chunk
+    if truncated:
         yield TelegramChunk(_TRUNCATED, _TRUNCATED)

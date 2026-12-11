@@ -20,11 +20,19 @@ typing actions, including the first action for another prompt.
 See [Telegram's `sendChatAction` documentation](https://core.telegram.org/bots/api#sendchataction).
 
 The gateway renders assistant Markdown as escaped Telegram HTML, accepts
-HTTP(S) links and disables previews. It retains at most 48 KiB of text plus
-tag bytes during rendering and sends at most 48 KiB of HTML in 12 messages
-per reply, including a reserved truncation notice. A message carries at most
-4,096 UTF-16 units of visible text and 32 KiB of HTML before parsing. The
-existing IPC response limit also bounds Markdown input to the gateway.
+HTTP(S) links and disables link previews. It sends up to five Markdown
+images as native photos in reply order. An eligible URL uses HTTPS and has
+no embedded credentials. Telegram fetches the image URL directly and applies
+its own image limits. When present, alt text supplies a caption of up to
+1,024 UTF-16 units. Eligible images beyond the photo limit become links.
+See [Telegram's `sendPhoto` documentation](https://core.telegram.org/bots/api#sendphoto).
+
+The gateway retains at most 48 KiB of text and markup during rendering and
+budgets at most 48 KiB for the rendered reply. Text, photos and the reserved
+truncation notice share the 12-message limit. A photo and its text fallback
+share one message slot. The byte budget reserves enough for either form.
+A text message carries at most 4,096 UTF-16 units of visible text and 32 KiB
+of HTML before parsing. The IPC response limit bounds Markdown input.
 
 Splits prefer paragraph, line or word boundaries within Unicode extended
 grapheme boundaries. A cluster too large for a message splits at a code
@@ -32,11 +40,11 @@ point. Fenced code keeps its whitespace and line endings as parsed. Visible
 separators outside the code protect edge whitespace from Telegram's
 message trimming. Telegram may still normalize characters such as tabs.
 
-An explicit Telegram formatting rejection retries that chunk as plain text.
-An explicit rate-limit rejection can retry the same chunk after the
-requested delay, with at most two rate-limit retries and ten seconds of
-waiting per reply. Other delivery failures stop the reply, and successful
-chunks are never resent.
+An explicit Telegram photo rejection replaces the photo with a text link.
+An explicit formatting rejection retries that text message as plain text.
+Text and photo delivery share a budget of two rate-limit retries and ten
+seconds of waiting per reply. Other delivery failures stop the reply,
+including an ambiguous photo timeout.
 
 The adapter reserves one slot for the entire installation. Busy requests are
 rejected immediately. Each accepted prompt starts a fresh Pi 1.8.0 process
