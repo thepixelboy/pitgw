@@ -2,6 +2,7 @@
 
 import asyncio
 import fcntl
+import json
 import os
 import shlex
 import sys
@@ -209,10 +210,21 @@ async def test_busy_and_cancellation_are_global_but_routed_by_owner(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scenario", ["post-settlement", "malformed", "handled", "process-exit"]
+    ("scenario", "stage", "detail"),
+    [
+        ("post-settlement", "final_state", "unexpected_rpc"),
+        ("malformed", "prompt", "invalid_frame"),
+        ("handled", "prompt", "unexpected_rpc"),
+        ("process-exit", "prompt", "unexpected_eof"),
+    ],
 )
 async def test_uncertain_work_is_preserved_and_never_resubmitted(
-    config: AdapterConfig, workspace: Path, scenario: str
+    config: AdapterConfig,
+    workspace: Path,
+    scenario: str,
+    stage: str,
+    detail: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     transcripts = workspace / "transcripts"
     transcripts.mkdir(mode=0o700)
@@ -243,6 +255,10 @@ async def test_uncertain_work_is_preserved_and_never_resubmitted(
             assert event["data"]["outcome"] == "uncertain"
             assert "text" not in event["data"]
     await adapter.close()
+    assert caplog.messages == [
+        f"adapter_operation_failed operation=prompt stage={stage} outcome=uncertain "
+        f"reason=completion_unverified detail={detail}"
+    ]
 
     restarted = Adapter(config)
     previous = restarted.sessions.get(10)
@@ -279,6 +295,180 @@ async def test_uncertain_work_is_preserved_and_never_resubmitted(
             assert event["data"]["result_generation"] != previous.generation
     await restarted.close()
     assert {item.name: item.read_bytes() for item in folder.iterdir()} == evidence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "outcome", "reason", "stage", "detail", "attempts"),
+    [
+        ("retry", "succeeded", None, None, None, ["error", "stop"]),
+        (
+            "retry-exhausted",
+            "failed",
+            "native_failure",
+            "prompt",
+            "provider_unavailable",
+            ["error", "error"],
+        ),
+        (
+            "provider-error",
+            "failed",
+            "native_failure",
+            "prompt",
+            "provider_billing",
+            ["error"],
+        ),
+        ("retry-hold", "cancelled", "cancel_requested", None, None, ["error"]),
+        (
+            "retry-hold",
+            "interrupted",
+            "deadline_exceeded",
+            "prompt",
+            "deadline",
+            ["error"],
+        ),
+        (
+            "bad-transcript",
+            "uncertain",
+            "session_inconsistent",
+            "transcript",
+            "transcript_rejected",
+            ["stop"],
+        ),
+        (
+            "transcript-recovery-fault",
+            "uncertain",
+            "session_inconsistent",
+            "transcript",
+            "transcript_recovery_failed",
+            ["stop"],
+        ),
+        (
+            "spawn-missing",
+            "failed",
+            "startup_failed",
+            "spawn",
+            "executable_missing",
+            [],
+        ),
+    ],
+)
+async def test_native_retry_and_failure_diagnostics(
+    config: AdapterConfig,
+    workspace: Path,
+    scenario: str,
+    outcome: str,
+    reason: str | None,
+    stage: str | None,
+    detail: str | None,
+    attempts: list[str],
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcripts = workspace / "transcripts"
+    transcripts.mkdir(mode=0o700)
+    recovery_fault = scenario == "transcript-recovery-fault"
+    executable = (
+        str(workspace / "missing-pi")
+        if scenario == "spawn-missing"
+        else workload(workspace, "bad-transcript" if recovery_fault else scenario)
+    )
+    config = replace(
+        config,
+        pi=replace(
+            config.pi,
+            executable=executable,
+            working_directory=str(workspace),
+            session_directory=str(transcripts),
+        ),
+    )
+    if outcome == "interrupted":
+        config = replace(
+            config, limits=replace(config.limits, execution_timeout_seconds=0.5)
+        )
+    adapter = Adapter(config)
+    if recovery_fault:
+        mark_unusable = MagicMock(
+            side_effect=RuntimeError("synthetic-private-recovery-exception")
+        )
+        monkeypatch.setattr(adapter.sessions, "mark_unusable", mark_unusable)
+        loop = asyncio.get_running_loop()
+        asyncio_errors = MagicMock(wraps=loop.call_exception_handler)
+        monkeypatch.setattr(loop, "call_exception_handler", asyncio_errors)
+    async with AdapterServer(config, adapter.handle, peer_reader=accepted):
+        async with await connect_client(config) as client:
+            response = await client.request(
+                10,
+                Method.PROMPT,
+                {"text": "synthetic-private-prompt", "expected_generation": None},
+            )
+            assert response["ok"]
+            async with asyncio.timeout(5):
+                if outcome == "cancelled":
+                    while not (workspace / "active-cancel-ready").exists():
+                        await asyncio.sleep(0.01)
+                    operation = cast(Admission, response["result"])
+                    cancelled = await client.request(
+                        10,
+                        Method.CANCEL,
+                        {
+                            "operation_id": operation["operation_id"],
+                            "session_generation": None,
+                        },
+                    )
+                    assert cancelled["ok"]
+                event = await client.next_event()
+            assert event["event"] == "operation_finished"
+            data = event["data"]
+            assert (data["outcome"], data["reason"]) == (outcome, reason)
+            if outcome == "succeeded":
+                assert data["text"] == "Synthetic answer."
+            else:
+                assert "text" not in data
+            assert adapter.fatal.is_set() is recovery_fault
+            session = adapter.sessions.get(10)
+            assert session is not None
+            assert session.interrupted is (outcome not in {"succeeded", "cancelled"})
+            if session.interrupted:
+                refused = await client.request(
+                    10,
+                    Method.PROMPT,
+                    {
+                        "text": "synthetic-private-prompt",
+                        "expected_generation": session.generation,
+                    },
+                )
+                assert not refused["ok"] and refused["error"]["code"] == (
+                    "unavailable" if recovery_fault else "recovery_required"
+                )
+    await adapter.close()
+    if recovery_fault:
+        mark_unusable.assert_called_once()
+        task = adapter.task
+        assert task is not None and task.done() and task.exception() is None
+        adapter.task = None
+        del task
+        await asyncio.sleep(0)
+        asyncio_errors.assert_not_called()
+
+    evidence = list(transcripts.glob("*/*.jsonl"))
+    assert len(evidence) == int(bool(attempts))
+    if evidence:
+        rows = [json.loads(line) for line in evidence[0].read_text().splitlines()]
+        assert [row["message"]["stopReason"] for row in rows[1:]] == attempts
+    assert caplog.messages == (
+        []
+        if stage is None
+        else [
+            f"adapter_operation_failed operation=prompt stage={stage} "
+            f"outcome={outcome} reason={reason} detail={detail}"
+        ]
+    )
+    captured = capfd.readouterr()
+    assert "synthetic-private-" not in caplog.text + captured.out + captured.err
+    if recovery_fault:
+        assert "Traceback" not in captured.err
 
 
 @pytest.mark.asyncio

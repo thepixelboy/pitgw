@@ -18,6 +18,13 @@ state, stream closure and child cleanup, then verified persistence. The
 association remains pinned to the original generation throughout. Recovery
 markers survive adapter interruption. Interrupted prompts are never replayed.
 
+An assistant error can end one attempt while Pi continues with its own
+retry. The adapter waits for settlement within the original execution
+deadline and uses the final assistant outcome. A settled provider failure
+with verified final state and clean shutdown leaves the interruption
+marker and transcript evidence in place. A later successful attempt can
+complete normally after transcript verification.
+
 Cancellation is owner- and generation-bound. It can stop admission before
 launch or request Pi's native abort during execution. Keep stdin open
 until correlated abort acknowledgement and any required settlement arrive

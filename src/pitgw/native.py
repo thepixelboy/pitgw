@@ -1,19 +1,93 @@
 """One bounded Pi RPC conversation over a fresh subprocess generation."""
 
 import asyncio
+import errno
 import os
+import re
 import signal
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import Literal
 
 from pitgw.config.models import AdapterConfig
 from pitgw.config.validation import inherited_environment
-from pitgw.protocol.framing import ProtocolError, decode_frame, encode_frame
+from pitgw.protocol.framing import decode_frame, encode_frame
 from pitgw.protocol.schema import Outcome, OutcomeReason
 from pitgw.sessions.registry import Session, Sessions
 
 
+class ProviderFailure(StrEnum):
+    BILLING = "provider_billing"
+    AUTH = "provider_auth"
+    REQUEST = "provider_request"
+    RATE_LIMIT = "provider_rate_limit"
+    TIMEOUT = "provider_timeout"
+    UNAVAILABLE = "provider_unavailable"
+    NETWORK = "provider_network"
+    TLS = "provider_tls"
+    OTHER = "provider_unknown"
+
+
+_HTTP_FAILURES = {
+    400: ProviderFailure.REQUEST,
+    401: ProviderFailure.AUTH,
+    402: ProviderFailure.BILLING,
+    403: ProviderFailure.AUTH,
+    404: ProviderFailure.REQUEST,
+    408: ProviderFailure.TIMEOUT,
+    422: ProviderFailure.REQUEST,
+    429: ProviderFailure.RATE_LIMIT,
+    500: ProviderFailure.UNAVAILABLE,
+    502: ProviderFailure.UNAVAILABLE,
+    503: ProviderFailure.UNAVAILABLE,
+    504: ProviderFailure.TIMEOUT,
+    529: ProviderFailure.UNAVAILABLE,
+}
+_HTTP_STATUS = re.compile(
+    r"(?:^\s*|\b(?:http|status(?:\s+code)?)\s*[:=]?\s*)([45][0-9]{2})\b"
+)
+
+type FailureStage = Literal[
+    "session_prepare",
+    "spawn",
+    "preflight",
+    "prompt",
+    "final_state",
+    "shutdown",
+    "cancel",
+    "transcript",
+    "cleanup",
+]
+type FailureDetail = (
+    ProviderFailure
+    | Literal[
+        "unexpected_rpc",
+        "unexpected_eof",
+        "invalid_frame",
+        "output_limit",
+        "locator_changed",
+        "nonzero_exit",
+        "deadline",
+        "io_error",
+        "executable_missing",
+        "permission_denied",
+        "invalid_executable",
+        "abort_unverified",
+        "process_group_unverified",
+        "transcript_rejected",
+        "transcript_recovery_failed",
+        "registry_error",
+        "internal_error",
+    ]
+)
+
+
 class NativeError(Exception):
     """Native output could not establish the required lifecycle evidence."""
+
+    def __init__(self, detail: FailureDetail = "unexpected_rpc") -> None:
+        super().__init__()
+        self.detail = detail
 
 
 class CleanupError(Exception):
@@ -26,6 +100,36 @@ class Run:
     reason: OutcomeReason | None = "completion_unverified"
     locator: tuple[str, str] | None = None
     text: str | None = None
+    stage: FailureStage | None = None
+    detail: FailureDetail | None = None
+
+
+def _provider_failure(error: object) -> ProviderFailure:
+    if not isinstance(error, str):
+        return ProviderFailure.OTHER
+    # Provider text is untrusted. Only return a fixed diagnostic category.
+    sample = error[:4096].casefold()
+    status = _HTTP_STATUS.search(sample)
+    if status and (code := int(status[1])) in _HTTP_FAILURES:
+        return _HTTP_FAILURES[code]
+    for kind, terms in (
+        (ProviderFailure.BILLING, ("payment required", "insufficient credits")),
+        (
+            ProviderFailure.AUTH,
+            ("invalid api key", "unauthorized", "authentication failed"),
+        ),
+        (ProviderFailure.RATE_LIMIT, ("rate limit", "too many requests")),
+        (ProviderFailure.UNAVAILABLE, ("overloaded", "service unavailable")),
+        (ProviderFailure.TLS, ("certificate", "tls")),
+        (ProviderFailure.TIMEOUT, ("timed out", "timeout")),
+        (
+            ProviderFailure.NETWORK,
+            ("econnreset", "econnrefused", "enotfound", "fetch failed"),
+        ),
+    ):
+        if any(term in sample for term in terms):
+            return kind
+    return ProviderFailure.OTHER
 
 
 def _signal(process: asyncio.subprocess.Process, sig: int) -> bool:
@@ -79,20 +183,24 @@ class Exchange:
         await self.stdin.drain()
 
     async def read(self) -> dict[str, object] | None:
-        raw = await self.stdout.readline()
+        try:
+            raw = await self.stdout.readline()
+        except ValueError:
+            raise NativeError("output_limit") from None
         if not raw:
             return None
         self.total += len(raw)
         if self.total > self.limits.max_operation_output_bytes:
-            raise NativeError
+            raise NativeError("output_limit")
         return decode_frame(raw, self.limits.max_event_bytes)
 
     async def state(self, request_id: str) -> tuple[str, str]:
         await self.send("get_state", request_id=request_id)
         record = await self.read()
+        if record is None:
+            raise NativeError("unexpected_eof")
         if (
-            record is None
-            or record.get("type") != "response"
+            record.get("type") != "response"
             or record.get("id") != request_id
             or record.get("command") != "get_state"
             or record.get("success") is not True
@@ -112,14 +220,14 @@ class Exchange:
             raise NativeError
         return native_id, path
 
-    async def prompt(self, text: str) -> str:
+    async def prompt(self, text: str) -> str | ProviderFailure:
         await self.send("prompt", message=text)
         acknowledged = settled = started = False
-        answer: str | None = None
+        answer: str | ProviderFailure | None = None
         while not (acknowledged and settled):
             record = await self.read()
             if record is None:
-                raise NativeError
+                raise NativeError("unexpected_eof")
             kind = record.get("type")
             if settled and kind != "response":
                 raise NativeError
@@ -147,7 +255,13 @@ class Exchange:
             elif kind == "message_end":
                 message = record.get("message")
                 if isinstance(message, dict) and message.get("role") == "assistant":
-                    answer = self.answer(message)
+                    # A failed attempt can precede Pi's own retry. Only the
+                    # final assistant outcome counts once the agent settles.
+                    answer = (
+                        _provider_failure(message.get("errorMessage"))
+                        if message.get("stopReason") == "error"
+                        else self.answer(message)
+                    )
         if answer is None:
             raise NativeError
         return answer
@@ -170,7 +284,7 @@ class Exchange:
                     raise NativeError
                 size += len(part.encode())
                 if size > self.limits.max_response_text_bytes:
-                    raise NativeError
+                    raise NativeError("output_limit")
                 parts.append(part)
         return "".join(parts)
 
@@ -195,35 +309,55 @@ async def run(
     if session.filename is not None:
         argv += ["--session", str(folder / session.filename)]
 
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=pi.working_directory,
-        env=inherited_environment(pi.inherit_environment, os.environ),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-        limit=limits.max_event_bytes + 1,
-    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=pi.working_directory,
+            env=inherited_environment(pi.inherit_environment, os.environ),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+            limit=limits.max_event_bytes + 1,
+        )
+    except OSError as error:
+        detail: FailureDetail = "io_error"
+        match error.errno:
+            case errno.ENOENT:
+                detail = "executable_missing"
+            case errno.EACCES | errno.EPERM:
+                detail = "permission_denied"
+            case errno.ENOEXEC:
+                detail = "invalid_executable"
+        return Run("failed", "startup_failed", stage="spawn", detail=detail)
     exchange = Exchange(process, config)
 
     initial: tuple[str, str] | None = None
     dispatched = False
+    stage: FailureStage = "preflight"
 
     async def converse() -> Run:
-        nonlocal initial, dispatched
+        nonlocal initial, dispatched, stage
         async with asyncio.timeout(limits.startup_timeout_seconds):
             initial = await exchange.state("preflight")
             sessions.check_locator(session, *initial)
         async with asyncio.timeout(limits.execution_timeout_seconds):
             dispatched = True
+            stage = "prompt"
             reply = await exchange.prompt(text)
+            stage = "final_state"
             if await exchange.state("final") != initial:
-                raise NativeError
+                raise NativeError("locator_changed")
+        stage = "shutdown"
         exchange.stdin.close()
         async with asyncio.timeout(limits.shutdown_timeout_seconds):
-            if await exchange.read() is not None or await process.wait() != 0:
+            if await exchange.read() is not None:
                 raise NativeError
+            if await process.wait() != 0:
+                raise NativeError("nonzero_exit")
+        if isinstance(reply, ProviderFailure):
+            # Preserve the interruption marker and failed transcript evidence.
+            return Run("failed", "native_failure", stage="prompt", detail=reply)
         return Run("succeeded", None, initial, reply)
 
     dialog = asyncio.create_task(converse())
@@ -257,13 +391,22 @@ async def run(
                     return Run(
                         "cancelled", "cancel_requested", initial if dispatched else None
                     )
-        except (OSError, ValueError, TimeoutError, NativeError, ProtocolError):
+        except (OSError, ValueError, NativeError):
             pass
-        return Run("uncertain", "cancellation_unverified")
+        return Run(
+            "uncertain",
+            "cancellation_unverified",
+            stage="cancel",
+            detail="abort_unverified",
+        )
     except TimeoutError:
-        return Run("interrupted", "deadline_exceeded")
-    except (OSError, ValueError, NativeError, ProtocolError):
-        return Run()
+        return Run("interrupted", "deadline_exceeded", stage=stage, detail="deadline")
+    except NativeError as error:
+        return Run(stage=stage, detail=error.detail)
+    except OSError:
+        return Run(stage=stage, detail="io_error")
+    except ValueError:
+        return Run(stage=stage, detail="invalid_frame")
     finally:
         dialog.cancel()
         cancelling.cancel()

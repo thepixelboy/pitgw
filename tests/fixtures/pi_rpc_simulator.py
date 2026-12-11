@@ -12,6 +12,10 @@ SCENARIOS = (
     "success",
     "early-events",
     "retry",
+    "retry-exhausted",
+    "retry-hold",
+    "provider-error",
+    "bad-transcript",
     "startup-cancel",
     "preflight-cancel",
     "preflight-late-start",
@@ -94,7 +98,7 @@ class Simulator:
         emit({"type": "agent_start"})
         emit({"type": "turn_start"})
 
-    def finish_prompt(self) -> None:
+    def finish_prompt(self, *, retried: bool = False) -> None:
         assistant: dict[str, object] = {
             "role": "assistant",
             "content": [{"type": "text", "text": "Synthetic answer."}],
@@ -112,14 +116,32 @@ class Simulator:
             "timestamp": 1,
         }
         emit({"type": "message_end", "message": assistant})
+        if retried:
+            emit({"type": "auto_retry_end", "success": True, "attempt": 1})
         emit({"type": "turn_end", "message": assistant, "toolResults": []})
         emit({"type": "agent_end", "messages": [assistant], "willRetry": False})
         self.persist(assistant)
-        self.streaming = False
-        emit({"type": "agent_settled", "aborted": False})
+        self.settle()
         if self.scenario == "post-settlement":
             self.start()
+
+    def settle(self) -> None:
+        self.streaming = False
+        emit({"type": "agent_settled", "aborted": False})
         self.pending = None
+
+    def fail_attempt(self, status: int, *, will_retry: bool) -> None:
+        assistant: dict[str, object] = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "synthetic-private-response"}],
+            "stopReason": "error",
+            "errorMessage": f"HTTP {status}: Authorization: synthetic-private-key",
+        }
+        if self.scenario == "provider-error":
+            sys.stderr.write("synthetic-private-stderr\n")
+        self.persist(assistant)
+        emit({"type": "message_end", "message": assistant})
+        emit({"type": "agent_end", "messages": [assistant], "willRetry": will_retry})
 
     def persist(self, assistant: dict[str, object]) -> None:
         with self.transcript.open("a", encoding="utf-8") as stream:
@@ -130,7 +152,9 @@ class Simulator:
                             "type": "session",
                             "version": 3,
                             "id": f"synthetic-{self.session}",
-                            "cwd": str(self.cwd),
+                            "cwd": "synthetic-private-cwd"
+                            if self.scenario == "bad-transcript"
+                            else str(self.cwd),
                             "timestamp": "2000-01-01T00:00:00.000Z",
                         }
                     )
@@ -194,19 +218,33 @@ class Simulator:
             if self.ready_marker is not None:
                 self.ready_marker.touch()
             return
-        if self.scenario == "retry":
-            emit({"type": "agent_end", "messages": [], "willRetry": True})
+        if self.scenario == "provider-error":
+            self.fail_attempt(402, will_retry=False)
+            self.settle()
+            return
+        if self.scenario in {"retry", "retry-exhausted", "retry-hold"}:
+            self.fail_attempt(503, will_retry=True)
             emit(
                 {
                     "type": "auto_retry_start",
                     "attempt": 1,
                     "maxAttempts": 2,
                     "delayMs": 1,
-                    "errorMessage": "Synthetic retry",
+                    "errorMessage": "HTTP 503: synthetic-private-key",
                 }
             )
+            if self.scenario == "retry-hold":
+                if self.ready_marker is not None:
+                    self.ready_marker.touch()
+                return
             self.start()
-            emit({"type": "auto_retry_end", "success": True, "attempt": 1})
+            if self.scenario == "retry-exhausted":
+                self.fail_attempt(503, will_retry=False)
+                emit({"type": "auto_retry_end", "success": False, "attempt": 1})
+                self.settle()
+                return
+            self.finish_prompt(retried=True)
+            return
         self.finish_prompt()
 
     def handle(self, command: dict[str, object]) -> None:

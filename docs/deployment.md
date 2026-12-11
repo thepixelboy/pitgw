@@ -31,9 +31,12 @@ ARM64 with Python 3.12, 3.13 and 3.14. Automated coverage uses a simulated
 Pi subprocess and mocked calls through the locked Telegram client
 (`python-telegram-bot` 22.8). Earlier live validation on Debian
 13 in a Linux container covered adoption, upgrade, rollback, Telegram
-replies and session persistence. Pi 1.8.0 is the RPC compatibility target.
-Qualify a fresh install on your systemd host with the actual Pi executable,
-provider and Telegram bot.
+replies and session persistence. A clean install was validated on Debian 13
+in an unprivileged Proxmox LXC with `nesting=1`, Python 3.13.5, systemd 257
+and the standalone Pi 1.8.0 Linux x64 binary. This covered Telegram replies,
+conversation continuity, automatic service startup and session persistence
+across a full container reboot. Qualify your own host with the actual Pi
+executable, provider and Telegram bot.
 
 ### Check systemd and cgroup v2
 
@@ -68,9 +71,11 @@ apt-get update && apt-get install python3-venv curl ca-certificates
 These checks use the shell's cgroup view. Startup of the supplied units
 also exercises systemd filesystem isolation and credential loading, and
 the adapter checks its own service cgroup before opening the socket.
-Fresh installation with nesting disabled still requires validation. Keep
-the host and container security settings in place, and inspect both unit
-journals if startup fails. See [host qualification](#qualify-the-host).
+In the validated Proxmox LXC, systemd credential loading failed with
+nesting disabled and succeeded with `nesting=1`. Treat that setting as part
+of the validated configuration and check credential loading on other
+hosts or container configurations. Keep the host and container security
+profiles in place. See [host qualification](#qualify-the-host).
 
 ### Install the official Pi Agent binary on Linux x64
 
@@ -277,11 +282,17 @@ runuser --pty -u pitgw-adapter -g pitgw-ipc -- \
 In Pi's terminal, use `/login` for providers with interactive
 authentication. Pi stores the result in the private `auth.json` in
 its agent directory, which defaults to `/var/lib/pitgw-rpc/.pi/agent`
-for the supplied unit. Use Pi's model picker to select the intended
-model and send a simple test prompt. Exit Pi after confirming the reply.
-Set `defaultProvider` and `defaultModel` in the same profile's
-`settings.json` to pin startup selection. Keep the profile readable by
-the adapter and private to that account.
+for the supplied unit. Use Pi's model picker to find the intended provider
+and exact model ID. Exit Pi, then set `defaultProvider` and `defaultModel`
+in the same profile's `settings.json`, preserving other settings. Use a
+model the provider account can access and pay for if it is billed. Keep
+the profile readable by the adapter and private to that account.
+
+Run the same interactive command again from the adapter's work directory.
+Check the model Pi selects on startup and send a simple test prompt
+before switching models. This verifies the saved defaults with the
+adapter identity. A successful prompt after manually switching models
+only verifies the newly selected model.
 [Pi's provider guide](https://github.com/earendil-works/pi/blob/867444aa64f64a5dd69efe74a620530fa5fd37ea/packages/coding-agent/docs/providers.md) ·
 [Pi's settings reference](https://github.com/earendil-works/pi/blob/867444aa64f64a5dd69efe74a620530fa5fd37ea/packages/coding-agent/docs/settings.md#model-and-thinking)
 
@@ -488,11 +499,23 @@ journalctl -u pitgw-rpc.service -u pitgw.service -n 100 --no-pager
   error, identify the group with
   `systemctl show -p ControlGroup pitgw-rpc.service`. Stop the unit and
   inspect its cgroup before starting it again.
-- **Pi starts but a prompt fails.** Check the executable and profile
-  under the adapter account, including provider authentication, model
-  selection, working directory and session directory. The supplied
-  units protect home directories. Keep token and provider credentials
-  private when sharing diagnostics.
+- **Pi starts but a prompt fails.** Filter the adapter journal for
+  `adapter_operation_failed` and read its `stage`, `outcome`, `reason`
+  and `detail` fields. A `provider_billing` detail can indicate HTTP 402.
+  Check credits and access for Pi's persisted default provider and model.
+  For `provider_auth`, check authentication under the adapter identity.
+  For rate limits, timeouts or provider availability errors, check the
+  provider's status and account limits. `provider_unknown` means the
+  error did not match a known category. These categories are diagnostic
+  hints. Share the structured line and versions, and keep raw RPC output,
+  stderr, credentials and transcripts private.
+- **The adapter reports a spawn, RPC or transcript failure.** For
+  `stage=spawn`, check the configured executable, working directory and
+  adapter access. For `unexpected_rpc`, `invalid_frame` or
+  `unexpected_eof`, check the Pi version and launch settings. For
+  `transcript_rejected` or `locator_changed`, check the adapter's configured
+  working and session directories and their permissions. Keep the affected
+  transcript in place for recovery.
 - **Pi is busy or a result is uncertain.** Check `/status`. Only the
   user who started a prompt can request its cancellation. Wait for the
   operation to settle before sending another prompt. If `/status`

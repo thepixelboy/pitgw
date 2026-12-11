@@ -2,6 +2,7 @@
 
 import asyncio
 import fcntl
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import uuid4
@@ -19,6 +20,8 @@ from pitgw.protocol.schema import (
 )
 from pitgw.sessions.models import RegistryError, UnusableTranscript
 from pitgw.sessions.registry import Session, Sessions
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -138,6 +141,7 @@ class Adapter:
         emit: Callable[[Event], None],
     ) -> None:
         result = native.Run("failed", "preflight_rejected")
+        stage: native.FailureStage = "session_prepare"
         try:
             if active.cancel.is_set():
                 result = native.Run("cancelled", "cancel_requested")
@@ -151,9 +155,11 @@ class Adapter:
                     )
                 await asyncio.to_thread(self.sessions.verify, session)
                 await asyncio.to_thread(self.sessions.begin, active.user, session)
+                stage = "preflight"
                 result = await native.run(
                     self.config, self.sessions, session, text, active.cancel
                 )
+                stage = "transcript"
                 if result.locator is not None:
                     try:
                         await asyncio.to_thread(
@@ -171,24 +177,53 @@ class Adapter:
                     )
         except native.CleanupError:
             self.fatal.set()
-            result = native.Run("uncertain", "cleanup_unverified")
+            result = native.Run(
+                "uncertain",
+                "cleanup_unverified",
+                stage="cleanup",
+                detail="process_group_unverified",
+            )
         except UnusableTranscript:
+            detail: native.FailureDetail = "transcript_rejected"
             if session is not None:
                 try:
                     await asyncio.to_thread(
                         self.sessions.mark_unusable, active.user, session
                     )
-                except RegistryError:
+                except Exception:
                     self.fatal.set()
-            result = native.Run("uncertain", "session_inconsistent")
+                    detail = "transcript_recovery_failed"
+            result = native.Run(
+                "uncertain",
+                "session_inconsistent",
+                stage=stage,
+                detail=detail,
+            )
         except RegistryError:
-            result = native.Run("uncertain", "session_inconsistent")
+            result = native.Run(
+                "uncertain",
+                "session_inconsistent",
+                stage=stage,
+                detail="registry_error",
+            )
         except OSError:
-            result = native.Run("failed", "startup_failed")
+            result = native.Run(
+                "failed", "startup_failed", stage=stage, detail="io_error"
+            )
         except Exception:
             self.fatal.set()
-            result = native.Run("uncertain", "completion_unverified")
+            result = native.Run(stage=stage, detail="internal_error")
         finally:
+            if result.stage is not None:
+                _LOG.warning(
+                    "adapter_operation_failed operation=%s stage=%s outcome=%s "
+                    "reason=%s detail=%s",
+                    "prompt" if active.prompt else "new_session",
+                    result.stage,
+                    result.outcome,
+                    result.reason,
+                    result.detail,
+                )
             data: FinishedData = {
                 "outcome": result.outcome,
                 "reason": result.reason,

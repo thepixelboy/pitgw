@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import stat
@@ -164,6 +165,8 @@ def _run_cli(program: str, description: str, *, adapter: bool) -> None:
                 print("warning: unrestricted RPC policy selected", file=sys.stderr)
             if not args.check_config and not args.show_config:
                 _require_systemd(config.peer_uids)
+                logging.basicConfig()
+                logging.getLogger("pitgw").setLevel(config.logging.level)
                 asyncio.run(_serve_adapter(config))
                 return
             effective = effective_config(config)
