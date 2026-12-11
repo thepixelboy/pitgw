@@ -17,26 +17,23 @@ if [[ ! -e $LIVE/.pitgw-install && ! -L $LIVE/.pitgw-install ]]; then
         die 'Use --adopt-stopped with the existing full commit ID for first adoption.'
     require_stopped || die 'Legacy adoption requires both units stopped and their cgroups empty.'
     installed_commit=$3
-    installed_gate=gate=0
     adopting=1
 else
     [[ $# == 1 ]] || die 'This installation already has a recorded commit ID.'
     read_install "$LIVE"
 fi
 [[ $commit != "$installed_commit" ]] || die 'This commit is already installed.'
-if [[ $installed_gate == gate=0 ]]; then
-    require_stopped || die 'Stop both legacy units before updating.'
-fi
 prepare_packages
 verify_compatible "$LIVE" "$WORK/candidate"
-if [[ $installed_gate == gate=0 ]]; then install_gate; fi
+if ((adopting)); then install_gate; fi
 acquire_gate
-if [[ $installed_gate == gate=0 ]]; then
+if ((adopting)); then
     require_stopped || die 'Legacy units must remain stopped during adoption.'
-else
+    record_legacy "$installed_commit"
+elif [[ $installed_gate == gate=1 ]]; then
     require_live_gate
 fi
-if ((adopting)); then record_legacy "$installed_commit"; fi
+# An adopted adapter without lock support is quiesced by stopping both units.
 transaction=1
 stop_services || die 'Could not stop both services cleanly.'
 if [[ -e $PREVIOUS || -L $PREVIOUS ]]; then

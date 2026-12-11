@@ -197,6 +197,44 @@ def test_legacy_adoption_requires_stopped_units(deployed: Path) -> None:
     assert (deployed / "previous" / ".pitgw-rollback").read_text() == f"{_OLD}\n"
 
 
+def test_standard_update_after_rollback_to_adopted_install(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    previous = tmp_path / "previous"
+    live.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    state = config / "state"
+    state.write_text("protected fixture")
+    adopted_metadata = f"pitgw-bundle-v1\n{_OLD}\ngate=0\n"
+
+    update = _run(tmp_path, "update", adopt=True, stopped=True)
+    assert update.returncode == 0, update.stderr
+    assert _commit(live) == _NEW
+    assert (previous / ".pitgw-install").read_text() == adopted_metadata
+
+    rollback = _run(tmp_path, "rollback")
+    assert rollback.returncode == 0, rollback.stderr
+    assert (live / ".pitgw-install").read_text() == adopted_metadata
+    assert _commit(previous) == _NEW
+    events = tmp_path / "events"
+    assert events.read_text().splitlines()[-1] == f"start adapter gateway {_OLD}"
+    events_before_update = events.read_text()
+
+    update = _run(tmp_path, "update")
+    assert update.returncode == 0, update.stderr
+    assert _commit(live) == _NEW
+    assert (previous / ".pitgw-install").read_text() == adopted_metadata
+    assert (previous / ".pitgw-rollback").read_text() == f"{_OLD}\n"
+    assert state.read_text() == "protected fixture"
+    assert events.read_text().removeprefix(events_before_update).splitlines() == [
+        "staged",
+        "compatible",
+        "locked",
+        "stop gateway adapter",
+        f"start adapter gateway {_NEW}",
+    ]
+
+
 @pytest.mark.parametrize("script", ["update", "rollback"])
 @pytest.mark.parametrize("marker_state", ["missing", "wrong-commit", "symlink"])
 def test_unmanaged_rollback_slot_is_preserved_before_staging_or_stop(

@@ -143,16 +143,24 @@ bash ./update.sh "$PWD" --adopt-stopped FULL_PREVIOUS_COMMIT_ID
 
 For subsequent upgrades, run the new bundle's update script. It stages
 dependencies and validates a candidate environment before downtime. It
-then acquires the exclusive maintenance lock. A prompt or session reset
-holds a shared lock through completion and cleanup. An active operation
-makes the update exit without stopping either service. While maintenance
-holds the lock, new mutations are rejected. The adapter can still serve
-status and negotiate IPC, and the script verifies the running adapter opened
+then acquires the exclusive maintenance lock. On versions with lock support,
+a prompt or session reset holds a shared lock through completion and cleanup.
+An active operation makes the update exit without stopping either service.
+While maintenance holds the lock, new mutations are rejected. The adapter can
+still serve status and negotiate IPC, and the script verifies it opened
 the same lock file. This check needs the adapter identity to be able to
 inspect its service process's descriptors through `/proc`. If local security
 policy blocks that check, keep the policy enabled and stop both services
 cleanly during an idle maintenance window before invoking the update.
 Finish reading any reply already being delivered before updating.
+
+For a managed installation running an adopted version that predates
+maintenance locking, schedule an idle maintenance window. Wait for active
+operations and Telegram reply delivery to finish before starting the update.
+Ask authorized users to avoid prompts and session resets until both services
+restart. The older adapter can accept work until shutdown, which may
+interrupt an operation. Run the standard update command below. It stages
+packages and checks compatibility before stopping both services itself.
 
 ```sh
 bash ./update.sh "$PWD"
@@ -181,5 +189,4 @@ storage paths come from the deployed units and configuration. Custom unit
 command lines require the manual procedure above. Use automation exclusively
 for concurrent lifecycle changes during the maintenance window. An abrupt
 host loss or SIGKILL during a swap can require manual recovery from
-`/opt/.pitgw-deploy.*` or `/opt/pitgw.previous`. A rollback to a legacy
-environment requires another stopped upgrade.
+`/opt/.pitgw-deploy.*` or `/opt/pitgw.previous`.
