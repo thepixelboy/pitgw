@@ -1,11 +1,23 @@
 # Architecture
 
-PiTGW runs as two Python services on Linux under systemd. The gateway polls
-Telegram and translates private messages into four typed operations. The
-adapter owns Pi execution and session state. Run the services as separate
-unprivileged Unix users. A shared IPC group grants access to the Unix socket.
-Each endpoint checks its peer UID with Linux `SO_PEERCRED` before exchanging
-application data. See [the protocol](protocol.md).
+PiTGW runs as two Python services on a Linux host under systemd. A prompt
+travels from Telegram to the gateway, over a local Unix socket to the
+adapter, and into Pi Agent. The reply returns along the same path.
+
+| Component | Responsibility |
+| --- | --- |
+| Telegram | Delivers private bot messages, displays replies and typing indicators, and fetches eligible photo URLs. |
+| PiTGW gateway (`pitgw`) | Polls Telegram, checks the sender's numeric ID, translates supported commands, and delivers formatted replies. |
+| PiTGW adapter (`pitgw-rpc`) | Owns operation admission, starts and supervises Pi, and associates each authorized user with their transcript. |
+| Pi Agent | Uses its configured model and provider, writes transcripts, and invokes administrator-enabled tools and extensions. |
+| Model provider and external tools | The provider handles inference. Enabled tools or extensions may access local resources or contact other services under the adapter's permissions. |
+
+The gateway and adapter run as separate unprivileged Unix users. A shared
+IPC group grants access to the socket, and each endpoint checks its peer's
+Linux UID with `SO_PEERCRED` before exchanging application data. See
+[the protocol](protocol.md) and the [security model](security.md).
+
+## Telegram replies
 
 The gateway sends `sendChatAction` with `typing` as soon as the adapter
 admits a prompt, then refreshes it about every four seconds while awaiting
@@ -45,6 +57,8 @@ An explicit formatting rejection retries that text message as plain text.
 Text and photo delivery share a budget of two rate-limit retries and ten
 seconds of waiting per reply. Other delivery failures stop the reply,
 including an ambiguous photo timeout.
+
+## Operation lifecycle
 
 The adapter reserves one slot for the entire installation. Busy requests are
 rejected immediately. Each accepted prompt starts a fresh Pi 1.8.0 process

@@ -1,63 +1,413 @@
-# Initial deployment
+# Deployment
 
-The [systemd examples](../packaging/systemd) assume Debian or another Linux
-host with a working system service manager, CPython 3.12–3.14 and Pi 1.8.0.
-Use the units as administrator-owned templates. Adapt installation paths
-and create separate unprivileged gateway and adapter accounts. Make the
-adapter's primary group the socket group and grant only the gateway
-membership in that group. Install Pi and any trusted adapter wrapper
-outside home directories because the example units protect home.
+Use the deployment bundle to install PiTGW and manage updates and rollback
+on a Linux host. The scripts use the paths and units in the
+[systemd examples](../packaging/systemd).
 
-Provision the Telegram credential exclusively for the gateway. Set explicit
-numeric Telegram user IDs. Provision a private Pi profile or approved
-environment for the adapter and configure its provider independently.
-Check both TOML files locally with each executable's `--check-config`.
-The adapter unit points HOME to its private state directory for the Pi profile.
-Configure writable Pi state only under directories owned by the adapter.
-Never share a service identity or database between services.
+## Requirements and verification
 
-Run under systemd with `KillMode=control-group`, final SIGKILL enabled and
-finite stop deadlines. Keep `Delegate=no`. The adapter requires a
-readable unified cgroup v2 view at `/sys/fs/cgroup` that matches
-`/proc/self/cgroup` inside the container. Before opening the registry or
-socket, it verifies that its dedicated service cgroup contains only
-itself and has no subgroups. Keep unrelated processes and background
-startup commands out of that unit. Keep a private state directory and
-let systemd provision and remove the runtime socket directory. Use conservative unit
-memory and task limits. No cgroup delegation, additional capabilities,
-seccomp policy, or special AppArmor profile is required by PiTGW.
+- Linux with a working systemd system manager and unified cgroup v2.
+  Debian 13 is the reference deployment. An unprivileged Linux container
+  also needs a working system manager and a readable cgroup view that
+  matches the adapter's own membership.
+- CPython 3.12–3.14 with venv support. On Debian, install `python3-venv`
+  for the system Python and `ca-certificates` for HTTPS. The Pi download
+  example uses `curl`. Use `uv` on the build machine if building a bundle
+  from source.
+- [Pi Agent 1.8.0](https://github.com/earendil-works/pi/releases/tag/v1.8.0)
+  installed separately, with a working provider and model for the adapter
+  account. The Pi executable or an executable wrapper must be accessible
+  under the unit's `ProtectHome=yes` setting. Place it and its runtime
+  dependencies outside protected home directories.
+- Outbound access to Telegram from the gateway and to any network
+  endpoints required by the configured Pi provider or enabled tools.
+  Managed install and update stage hash-pinned wheels from public PyPI.
+  Provisioning and deployment changes require an administrator. The
+  services run as separate unprivileged accounts.
+- A [Telegram bot token and numeric user allowlist](#telegram-bot-and-authorized-users).
 
-Unprivileged Proxmox LXC is a deployment target conditional on systemd
-working with its normal container restrictions. Before use, qualify
-ownership and peer UIDs, credential access, Pi startup/restoration,
-cancellation, and unit-wide cleanup after a crash or stubborn child.
-Use `systemctl show -p ControlGroup pitgw-rpc.service` to identify the
-unit and inspect its membership during validation. Verify that a
-restart cannot accept IPC while a previous workload remains. If the
-adapter reports unverified membership or remaining processes, stop the
-unit and inspect its cgroup before starting it again.
-Run the same checks on Debian. Keep host security profiles enabled.
-macOS fixture tests do not qualify either deployment.
+The repository's CI matrix runs tests on Linux x86-64 and
+ARM64 with Python 3.12, 3.13 and 3.14. Automated coverage uses a simulated
+Pi subprocess and mocked calls through the locked Telegram client
+(`python-telegram-bot` 22.8). Earlier live validation on Debian
+13 in a Linux container covered adoption, upgrade, rollback, Telegram
+replies and session persistence. Pi 1.8.0 is the RPC compatibility target.
+Qualify a fresh install on your systemd host with the actual Pi executable,
+provider and Telegram bot.
 
-## Upgrade an existing Debian 13 LXC installation
+### Check systemd and cgroup v2
 
-These commands assume both existing units use the virtual environment at
+Run these checks as root inside the target Linux host or guest. On Debian,
+install venv support before checking `ensurepip`. Include the command-line
+HTTPS client and CA certificates if following the download example below.
+
+```sh
+apt-get update && apt-get install python3-venv curl ca-certificates
+```
+
+```sh
+(
+  set -eu
+  test "$(ps -p 1 -o comm=)" = systemd
+  test -d /run/systemd/system
+  systemctl show -p Version --value
+  test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+  test -r /sys/fs/cgroup/cgroup.controllers
+  membership=$(cat /proc/self/cgroup)
+  case "$membership" in
+    0::/*) ;;
+    *) printf '%s\n' 'Expected unified cgroup membership' >&2; exit 1 ;;
+  esac
+  cgroup="/sys/fs/cgroup${membership#0::}"
+  test -r "$cgroup/cgroup.procs"
+  test -r "$cgroup/cgroup.stat"
+  python3 -I -m ensurepip --version
+)
+```
+
+These checks use the shell's cgroup view. Startup of the supplied units
+also exercises systemd filesystem isolation and credential loading, and
+the adapter checks its own service cgroup before opening the socket.
+Fresh installation with nesting disabled still requires validation. Keep
+the host and container security settings in place, and inspect both unit
+journals if startup fails. See [host qualification](#qualify-the-host).
+
+### Install the official Pi Agent binary on Linux x64
+
+On Debian amd64 (`uname -m` reports `x86_64`), use the standalone
+`pi-linux-x64.tar.gz` from the official Pi Agent 1.8.0 release. The
+executable embeds the Bun runtime and needs no separate Node.js installation
+for this setup. Keep the executable and the archive's adjacent runtime
+assets together. Download both files from the same pinned upstream release.
+[Pi Agent 1.8.0 assets](https://github.com/earendil-works/pi/releases/expanded_assets/v1.8.0) ·
+[Pinned build configuration](https://raw.githubusercontent.com/earendil-works/pi/867444aa64f64a5dd69efe74a620530fa5fd37ea/packages/coding-agent/package.json)
+
+Run as root inside the target. The example uses a new root-owned directory
+outside protected home directories and outside PiTGW's installation path.
+Verify the archive against the upstream manifest before extracting it.
+
+```sh
+(
+  set -eu
+  umask 022
+  test "$(uname -m)" = x86_64
+  pi_stage=$(mktemp -d)
+  trap 'rm -rf -- "$pi_stage"' EXIT
+  cd "$pi_stage"
+  pi_release=https://github.com/earendil-works/pi/releases/download/v1.8.0
+  curl -fsSLO "$pi_release/pi-linux-x64.tar.gz"
+  curl -fsSLO "$pi_release/SHA256SUMS"
+  grep -E '^[0-9a-f]{64}  pi-linux-x64\.tar\.gz$' SHA256SUMS |
+    sha256sum --strict -c -
+  mkdir -m 0755 /opt/pi-1.8.0
+  tar --extract --gzip --file pi-linux-x64.tar.gz \
+    --directory /opt/pi-1.8.0 --strip-components=1 \
+    --no-same-owner --no-same-permissions
+  /opt/pi-1.8.0/pi --version
+)
+```
+
+Confirm the reported version is `1.8.0` before passing the executable to
+the installer. Configure provider credentials after the installer creates
+the adapter account.
+
+## Install a new deployment
+
+Obtain the deployment bundle for the revision you intend to install. To
+build it from the source checkout, use `bash packaging/build-bundle.sh COMMIT`
+with the intended commit. The resulting directory contains the wheel,
+source distribution, hash-pinned runtime requirements, deployment scripts
+and their checksum manifest. Open `docs/deployment.md` in the bundle for
+the complete installation procedure. The source distribution includes the
+other repository guides.
+
+Obtain the bundle and its checksum manifest through a trusted channel.
+Copy the entire directory as root without preserving source ownership.
+For example, stage it at `/root/pitgw-bundle` inside the target. The bundle
+directory, its `docs`, `packaging` and `packaging/systemd` directories,
+`SHA256SUMS`, and all manifest-listed files must be owned by UID 0 inside
+the guest and have group and other write bits clear. The required entries
+must be real directories or regular files, as appropriate.
+
+The installer checks every ancestor of the resolved bundle path, up to
+`/`. Each ancestor must be root-owned and protected against group and
+other writes, with an exception for root-owned sticky ancestors such as
+`/tmp`. A root-owned bundle under a regular user's home directory fails
+the ancestor check. Inspect the chain with `namei -l "$(pwd -P)"` from
+the copied bundle directory.
+
+Run the following as root from the bundle directory. Use the actual path
+to Pi or its trusted wrapper if you installed it somewhere else.
+
+```sh
+sha256sum --strict -c SHA256SUMS &&
+  bash ./install.sh "$PWD" /opt/pi-1.8.0/pi
+```
+
+The installer provisions the Unix accounts, groups, private state
+directories, configuration templates, virtual environment and systemd
+units. The services start out stopped and disabled. On a provisioning
+failure, inspect any new accounts and paths before retrying. For an
+existing installation, follow [the update procedure](#update-and-roll-back).
+
+### Configure and start the services
+
+Managed installs store the two TOML files in `/etc/pitgw` and the virtual
+environment in `/opt/pitgw`. Configure Telegram and Pi while both services
+are stopped, then start the adapter first.
+
+#### Telegram bot and authorized users
+
+1. In Telegram, open the official `@BotFather` chat and send `/newbot`.
+   Follow the prompts and keep the resulting token private.
+   [Telegram bot setup](https://core.telegram.org/bots/tutorial#obtain-your-bot-token)
+2. As root, create a private token file. This command fails if the file
+   already exists. Use a protected local editor to save just the token
+   on one line. Keep it out of command arguments, browser history and
+   copied output.
+
+   ```sh
+   (umask 077; set -C; : > /etc/pitgw/credentials/telegram-token)
+   stat -c '%U %a' /etc/pitgw/credentials/telegram-token
+   ```
+
+   Confirm the output is `root 600`. The shipped gateway unit loads this
+   file as the systemd credential `telegram-token`.
+3. Before starting PiTGW, ask one intended user to send a unique setup
+   message in a private chat with the bot, such as `/pitgw_id_example_71`.
+   Pick a different marker for each lookup and set `marker` to that exact
+   message in the snippet below. Use only one polling client at a time.
+   The bot must have no active webhook.
+   [Telegram `getUpdates`](https://core.telegram.org/bots/api#getupdates)
+
+   Run this lookup as root on the target. It reads the token from the
+   protected file and sends the request directly to Telegram over TLS.
+   Its output contains only the matching numeric sender ID or a sanitized
+   diagnostic.
+
+   ```sh
+   python3 -I - <<'PY'
+   import json
+   import re
+   import ssl
+   from contextlib import closing
+   from http.client import HTTPException, HTTPSConnection
+   from pathlib import Path
+
+   marker = "/pitgw_id_example_71"
+   try:
+       path = Path("/etc/pitgw/credentials/telegram-token")
+       token = path.read_text(encoding="ascii").removesuffix("\n")
+       if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+           raise SystemExit("Check the bot token file format.")
+       tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+       tls.load_default_certs()
+       with closing(
+           HTTPSConnection("api.telegram.org", timeout=10, context=tls)
+       ) as client:
+           client.request(
+               "POST",
+               f"/bot{token}/getUpdates",
+               body='{"allowed_updates":["message"],"timeout":0}',
+               headers={"Content-Type": "application/json"},
+           )
+           response = client.getresponse()
+           if response.status != 200:
+               raise SystemExit(f"Telegram getUpdates failed (HTTP {response.status}).")
+           payload = json.load(response)
+   except (HTTPException, OSError, ValueError):
+       raise SystemExit("Could not read the token or retrieve Telegram updates.") from None
+
+   if not isinstance(payload, dict) or not payload.get("ok"):
+       raise SystemExit("Telegram rejected getUpdates.")
+   sender_ids = set()
+   for update in payload["result"]:
+       message = update.get("message", {})
+       sender = message.get("from", {})
+       user_id = sender.get("id")
+       if (
+           message.get("text") == marker
+           and message.get("chat", {}).get("type") == "private"
+           and not sender.get("is_bot")
+           and type(user_id) is int
+       ):
+           sender_ids.add(user_id)
+   if len(sender_ids) != 1:
+       raise SystemExit("Expected one private sender. Check the marker and try again.")
+   print(sender_ids.pop())
+   PY
+   ```
+   For HTTP 401, check the bot token. For HTTP 409, check for another
+   poller or an active webhook. The lookup sends no offset to Telegram,
+   so setup messages remain pending. A slash-prefixed marker is
+   handled as a command-shaped message when the gateway starts.
+4. Repeat for each trusted user, then edit the existing `[telegram]`
+   section in `/etc/pitgw/gateway.toml`. Replace the illustrative ID with
+   the numeric IDs collected above.
+
+   ```toml
+   [telegram]
+   allowed_user_ids = [123456789]
+   ```
+
+An empty list denies access. PiTGW accepts messages from allowlisted users
+in their private chat with the bot and ignores group messages and bot
+accounts. Keep Pi provider credentials in the adapter's profile.
+
+#### Pi Agent and model provider
+
+Use the adapter account to set up and test Pi after provisioning. For a
+managed install using the release-binary path above, the following opens
+Pi in a terminal under the adapter's UID and primary group, using its
+service home and work directory. Substitute the configured executable,
+profile and work directory if customized. The command keeps this test
+conversation in memory and disables tools and extensions.
+
+```sh
+runuser --pty -u pitgw-adapter -g pitgw-ipc -- \
+  env -i HOME=/var/lib/pitgw-rpc PATH=/usr/local/bin:/usr/bin:/bin \
+  TERM="${TERM:-xterm}" /bin/sh -c '
+    umask 077
+    cd /var/lib/pitgw-rpc/work || exit 1
+    exec /opt/pi-1.8.0/pi --no-session --no-tools --no-extensions \
+      --no-mcp --no-skills --no-prompt-templates
+  '
+```
+
+In Pi's terminal, use `/login` for providers with interactive
+authentication. Pi stores the result in the private `auth.json` in
+its agent directory, which defaults to `/var/lib/pitgw-rpc/.pi/agent`
+for the supplied unit. Use Pi's model picker to select the intended
+model and send a simple test prompt. Exit Pi after confirming the reply.
+Set `defaultProvider` and `defaultModel` in the same profile's
+`settings.json` to pin startup selection. Keep the profile readable by
+the adapter and private to that account.
+[Pi's provider guide](https://github.com/earendil-works/pi/blob/867444aa64f64a5dd69efe74a620530fa5fd37ea/packages/coding-agent/docs/providers.md) ·
+[Pi's settings reference](https://github.com/earendil-works/pi/blob/867444aa64f64a5dd69efe74a620530fa5fd37ea/packages/coding-agent/docs/settings.md#model-and-thinking)
+
+If your provider uses environment-based authentication, provision it
+privately for the adapter service and include the variable names in
+`pi.inherit_environment`. The command above uses the profile-based
+login. If you set an absolute `--agent-dir` in `pi.args`, use the same
+option in the interactive test. Verify the provider again through
+Telegram after startup to exercise the actual service environment.
+
+#### Start and check both services
+
+1. Run `systemctl start pitgw-rpc.service` as root. Check that the adapter
+   stays active and that the configured socket exists. The adapter opens
+   `/run/pitgw-rpc/rpc.sock` under the supplied unit.
+2. With the adapter running, check the gateway configuration as root
+   using the protected source token file. This flag applies only to the
+   check. The installed gateway unit uses the systemd credential.
+
+   ```sh
+   /opt/pitgw/bin/pitgw --config /etc/pitgw/gateway.toml --check-config \
+     --token-file /etc/pitgw/credentials/telegram-token &&
+     systemctl start pitgw.service
+   ```
+
+   Local configuration checks cover account names, paths and credential
+   format. Systemd creates the adapter's runtime directory on startup.
+   A standalone adapter check with `pitgw-rpc --check-config` also needs
+   that directory and the service's filesystem and group permissions.
+3. From an authorized private chat, send `/start`, then send a simple
+   prompt and check the reply. Try a follow-up that uses the conversation
+   context. As a separate check, verify that an unlisted user receives no
+   response. When ready, you can enable both units with
+   `systemctl enable pitgw-rpc.service pitgw.service`.
+
+## Update and roll back
+
+Back up your configuration, credentials and both state directories before
+maintenance. Use the same trusted bundle and checksum verification
+procedure as for [installation](#install-a-new-deployment). Finish any
+reply already being delivered before maintenance.
+
+### Update a managed installation
+
+From the new bundle directory, run as root:
+
+```sh
+bash ./update.sh "$PWD"
+```
+
+The script stages dependencies and checks installation compatibility
+before downtime. It then acquires the exclusive maintenance lock. On
+versions with lock support, a prompt or session reset holds a shared lock
+through completion and cleanup. An active operation makes the update
+exit before stopping either service. While maintenance holds the lock,
+the adapter rejects new prompts and session resets. The script verifies
+that the running adapter opened the same lock file. This requires the
+adapter identity to be able to inspect its service process's descriptors
+through `/proc`. If local security policy blocks this check, keep the
+policy enabled and stop both services cleanly during an idle maintenance
+window before updating.
+
+For a managed installation running an adopted version that predates
+maintenance locking, schedule an idle maintenance window. Wait for active
+operations and Telegram reply delivery to finish before starting the update.
+Ask authorized users to avoid prompts and session resets until both services
+restart. The older adapter can accept work until shutdown, which may
+interrupt an operation. The same update command stages packages and checks
+compatibility before stopping both services itself.
+
+### Adopt an older manual deployment
+
+For the first upgrade of an older manual installation using the managed
+paths and units, stop both services cleanly during an idle maintenance
+window and supply the full installed commit ID. Adoption records the
+existing environment and keeps its service accounts and configuration.
+
+```sh
+bash ./update.sh "$PWD" --adopt-stopped FULL_PREVIOUS_COMMIT_ID
+```
+
+### Roll back a managed installation
+
+From the verified bundle directory, run as root:
+
+```sh
+bash ./rollback.sh
+```
+
+Rollback selects the previous environment after checking IPC and database
+schema compatibility. If the running version predates maintenance locking,
+stop both units cleanly in an idle maintenance window before invoking
+rollback. When updating again after rollback, follow the applicable
+[standard update procedure](#update-a-managed-installation).
+
+The scripts retain a single previous environment and record full commit
+IDs. An occupied `/opt/pitgw.previous` must carry a managed rollback
+marker matching its commit. Use a separate path for manual backups.
+Updates and rollbacks retain service enablement, TOML files, credentials,
+databases, transcripts and the Pi wrapper.
+
+After a swap, the scripts authenticate a connection to the adapter's
+actual socket before starting the gateway. They check systemd liveness
+and restart count during startup. Verify reply delivery and conversation
+persistence from an authorized private chat. A failed update attempts to
+restore the previous environment and restart it. If automatic recovery
+fails, keep the reported recovery directory for inspection. After abrupt
+host loss or SIGKILL during a swap, inspect `/opt/.pitgw-deploy.*` and
+`/opt/pitgw.previous` before retrying.
+
+## Manual update for an existing installation
+
+Use this procedure if your existing units use custom command lines.
+The example assumes both units use the virtual environment at
 `/opt/pitgw`. Confirm with `systemctl cat pitgw.service pitgw-rpc.service`
-and adapt the path if needed. Keep using the deployed units, TOML files,
-service accounts, Pi wrapper, credentials and state paths. The bundle's
-systemd and TOML files are reference material for manual installation.
-This update needs no database migration. Confirm the virtual environment
-contains only installed software. Keep a protected backup of the
-configuration, credentials and both state directories before upgrading.
+and adapt the path if needed. Keep the existing units, service accounts,
+TOML files, Pi wrapper, credentials and state paths. Verify that the
+current and target revisions use compatible IPC and database schemas
+before reusing live state.
 
-From the copied bundle inside the LXC, verify the checksums and prepare a
-local wheelhouse while the services are still running. Use the same
-supported Python minor version as the service. On Debian, the system
-Python needs its venv support installed.
+From the copied bundle directory, run as root. Verify the checksums and
+stage packages using the same supported Python minor version as the services:
 
 ```sh
 set -eu
-sha256sum -c SHA256SUMS
+sha256sum --strict -c SHA256SUMS
 bundle=$PWD
 stage=$(mktemp -d)
 python3 -m venv "$stage/check"
@@ -65,14 +415,12 @@ python3 -m venv "$stage/check"
   --dest "$stage/wheels" -r "$bundle/requirements.lock.txt"
 ```
 
-Wait until Pi is idle. In the same root shell, stop the gateway and then
-the adapter. Keep the prior environment at a rollback path and install the
-new bundle into a fresh environment at the original path. This build still
-uses the development version, so identify it by the bundle's commit and
-checksums.
+Wait until Pi is idle and reply delivery has finished. In the same root
+shell, preserve the old environment and install the new one at the path
+used by the units:
 
 ```sh
-rollback="/opt/pitgw.rollback-$(date +%Y%m%d%H%M%S)"
+rollback="/opt/pitgw.rollback-$(date +%Y%m%d-%H%M%S)"
 test ! -e "$rollback"
 systemctl stop pitgw.service
 systemctl stop pitgw-rpc.service
@@ -85,108 +433,71 @@ python3 -m venv /opt/pitgw
 systemctl start pitgw-rpc.service
 ```
 
-Wait for the configured adapter socket and check the adapter journal. Then
-start the gateway with `systemctl start pitgw.service`. From an authorized
-private chat, check `/status`, continue an existing conversation, and send a
-test prompt that produces formatted text and a long fenced code block.
-Confirm that chunks arrive in order and the journal has no delivery errors.
+Wait for the configured adapter socket and check the adapter journal. Start
+the gateway with `systemctl start pitgw.service`. Verify `/status`, an
+existing conversation, and a formatted reply from an authorized private
+chat. To roll back, stop the gateway and then the adapter, move the new
+environment aside, and move `$rollback` back to `/opt/pitgw`. Start the
+adapter first, wait for the socket, then start the gateway. Keep the live
+databases and transcripts in place.
 
-If the upgrade fails, stop both services, move the new environment aside,
-and move `$rollback` back to `/opt/pitgw` before restarting the adapter and
-gateway in that order. Keep the live databases and transcripts in place
-during rollback. The feature and its rollback use the same schema.
+## Systemd deployment requirements
 
-## Install, update and roll back with the deployment scripts
+For custom deployments, use the [systemd examples](../packaging/systemd) as
+administrator-owned templates. Create separate unprivileged accounts and
+grant the gateway access to the adapter's socket group. Keep private
+state and separate databases. Use `KillMode=control-group`, final SIGKILL
+enabled, finite stop deadlines, `Delegate=no`, and unit memory and task
+limits. Let systemd provision and remove the runtime socket directory.
+Keep existing host and container security profiles enabled.
 
-Build a bundle from an approved commit with
-`packaging/build-bundle.sh COMMIT`. It includes the three entry points,
-their shared helper, the wheel and source distribution, the commit ID and
-hash-pinned runtime requirements. Copy the full bundle to a root-owned
-directory on the target. Copy as root without preserving source ownership.
-Bundle files and subdirectories must be owned by root and writable only by
-root. Obtain the bundle and its checksum manifest through a trusted channel,
-then run `sha256sum -c SHA256SUMS` before invoking the scripts. The manifest
-checks integrity, and the trusted channel establishes provenance.
+The adapter requires a readable unified cgroup v2 view at
+`/sys/fs/cgroup` that matches `/proc/self/cgroup`. Before opening the
+registry or socket, it verifies that its service cgroup contains only
+itself and has no subgroups. Keep unrelated processes and background
+startup commands outside that unit.
 
-On initial installation, run as root inside the Debian LXC. Install Python
-3.12–3.14 with venv support and install Pi 1.8.0 first. Package staging
-requires public PyPI access. The executable or exec-style wrapper belongs
-outside home directories because the units set `ProtectHome=yes`.
+## Qualify the host
 
-```sh
-bash ./install.sh "$PWD" /absolute/path/to/pi-wrapper
-```
+After both units start, confirm Telegram polling and a reply from real Pi.
+Exercise cancellation, session restoration after restart, and reply loss
+without prompt replay. Qualify Linux peer authentication, unit resource
+limits, and descendant cleanup after a crash or stubborn child on the
+target host. Use `systemctl show -p ControlGroup pitgw-rpc.service` to
+locate the adapter's group. If systemd reports a mount namespace or
+credential setup error, inspect the journals with the supplied unit
+settings intact before treating the host as qualified.
 
-The installer creates the service accounts, groups, private directories,
-virtual environment, configuration templates and systemd units. It refuses
-an existing installation or conflicting accounts. It leaves the services
-stopped and disabled so the administrator can finish the configuration.
-If provisioning fails after creating accounts or directories, inspect those
-paths before retrying. The installer leaves them in place for inspection.
-Set the authorized numeric IDs in `/etc/pitgw/gateway.toml`, create the
-root-owned private Telegram credential file
-`/etc/pitgw/credentials/telegram-token` with mode 0600, and provision Pi's
-provider credentials separately under the adapter account. Use a protected
-editor to create the credential file and keep its value out of commands.
-Then start the adapter, wait for its socket, and start the gateway. Enable
-the services at boot if desired.
+## Troubleshooting
 
-For the first upgrade of an older manual deployment, stop both services
-cleanly during an idle maintenance window and supply the full installed
-commit ID. The script refuses live adoption because older adapters have no
-admission lock. This adopts the existing environment without reinstalling
-service accounts or regenerating configuration.
+Start with the state and recent journal entries for the two units. Use
+an account with permission to read the service journals.
 
 ```sh
-bash ./update.sh "$PWD" --adopt-stopped FULL_PREVIOUS_COMMIT_ID
+systemctl status pitgw-rpc.service pitgw.service
+journalctl -u pitgw-rpc.service -u pitgw.service -n 100 --no-pager
 ```
 
-For subsequent upgrades, run the new bundle's update script. It stages
-dependencies and validates a candidate environment before downtime. It
-then acquires the exclusive maintenance lock. On versions with lock support,
-a prompt or session reset holds a shared lock through completion and cleanup.
-An active operation makes the update exit without stopping either service.
-While maintenance holds the lock, new mutations are rejected. The adapter can
-still serve status and negotiate IPC, and the script verifies it opened
-the same lock file. This check needs the adapter identity to be able to
-inspect its service process's descriptors through `/proc`. If local security
-policy blocks that check, keep the policy enabled and stop both services
-cleanly during an idle maintenance window before invoking the update.
-Finish reading any reply already being delivered before updating.
-
-For a managed installation running an adopted version that predates
-maintenance locking, schedule an idle maintenance window. Wait for active
-operations and Telegram reply delivery to finish before starting the update.
-Ask authorized users to avoid prompts and session resets until both services
-restart. The older adapter can accept work until shutdown, which may
-interrupt an operation. Run the standard update command below. It stages
-packages and checks compatibility before stopping both services itself.
-
-```sh
-bash ./update.sh "$PWD"
-bash ./rollback.sh
-```
-
-Rollback selects the previous environment after checking IPC and database
-schema compatibility. The scripts keep a single previous environment and
-record full commit IDs. An occupied `/opt/pitgw.previous` must have a
-PiTGW-managed marker matching its installed commit. The scripts refuse an
-unmarked or mismatched directory before staging or stopping services. Keep
-manual backups at a separate path. Updates and rollbacks retain the existing
-service enablement, TOML files, credentials, databases, transcripts and Pi
-wrapper. After a swap,
-they authenticate the adapter over the actual socket before starting the
-gateway. The gateway check observes systemd liveness and restart count
-during startup. Verify Telegram delivery from an authorized private chat.
-A failed update restores the previous environment and attempts to restart
-it. If automatic recovery cannot finish, the script prints the directory
-containing the recovery files. Keep those files for inspection.
-
-The scripts automate the documented system unit and installation paths,
-including the root-owned `/opt/pitgw` virtual environment and the two
-`/etc/pitgw` TOML files. Existing service usernames, Pi settings and
-storage paths come from the deployed units and configuration. Custom unit
-command lines require the manual procedure above. Use automation exclusively
-for concurrent lifecycle changes during the maintenance window. An abrupt
-host loss or SIGKILL during a swap can require manual recovery from
-`/opt/.pitgw-deploy.*` or `/opt/pitgw.previous`.
+- **The bot is silent.** Check that the gateway is active, the chat is
+  private, and the sender's numeric ID is allowlisted. Verify the gateway
+  credential and outbound Telegram access. Use one poller per bot token
+  and remove any webhook before using PiTGW polling.
+- **The adapter is unavailable.** Check the adapter journal first. Verify
+  that both TOML files use the same socket path and that the configured
+  account names match the units. For a cgroup membership or cleanup
+  error, identify the group with
+  `systemctl show -p ControlGroup pitgw-rpc.service`. Stop the unit and
+  inspect its cgroup before starting it again.
+- **Pi starts but a prompt fails.** Check the executable and profile
+  under the adapter account, including provider authentication, model
+  selection, working directory and session directory. The supplied
+  units protect home directories. Keep token and provider credentials
+  private when sharing diagnostics.
+- **Pi is busy or a result is uncertain.** Check `/status`. Only the
+  user who started a prompt can request its cancellation. Wait for the
+  operation to settle before sending another prompt. If `/status`
+  reports that your conversation needs recovery, `/new` starts a fresh
+  conversation while preserving the previous transcript.
+- **An update or rollback stops early.** Read the script's diagnostic
+  and the unit journals. For a busy adapter, retry in an idle window.
+  Keep any recovery directory reported by the script.

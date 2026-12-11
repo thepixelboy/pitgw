@@ -1,9 +1,14 @@
 # Contributing to PiTGW
 
-Read [AGENTS.md](AGENTS.md) and the approved specifications linked there.
-Keep changes within the approved milestone and report specification conflicts
-for review. See [the milestone 0 review](docs/milestone-0-review.md) for
-decisions and verification assigned to later milestones.
+Read [AGENTS.md](AGENTS.md) and its linked specifications before changing
+behavior. Keep changes focused, update relevant documentation and tests,
+and flag any specification conflicts in the pull request.
+
+Use the [issue tracker](https://github.com/thepixelboy/pitgw/issues) for
+ordinary bugs and questions. Include the PiTGW, Python and Pi versions,
+relevant deployment details, and a short description of how to reproduce
+the problem. Use redacted or synthetic examples. Follow [SECURITY.md](SECURITY.md)
+for vulnerability reports.
 
 ## Local checks
 
@@ -25,9 +30,11 @@ scenarios inspired by the tagged Pi 1.8.0 research. Its transcripts and
 events are test fixtures. Real Pi behavior requires the separate runtime
 verification described in [the lifecycle specification](docs/session-lifecycle.md).
 
-The dependency audit queries the Python Packaging Advisory Database through PyPI. Linux CI
-runs the checks on Python 3.12, 3.13, and 3.14, and is the target for future
-Linux-specific integration and security coverage.
+The dependency audit queries the Python Packaging Advisory Database through
+PyPI. [CI](.github/workflows/ci.yml) runs the locked checks and installs and
+smoke-tests the wheel on Linux x86-64 and ARM64 with Python 3.12, 3.13, and
+3.14. Run Linux-specific checks on Linux and report any relevant skips
+when opening a pull request.
 
 ## Dependency changes
 
@@ -57,4 +64,16 @@ Using its segmentation covers scripts and emoji beyond the Unicode
 categories exposed by the standard library. Audit Unicode-boundary
 regressions when updating the locked release.
 
-See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+## Publication checklist
+
+- [ ] Enable GitHub Private Vulnerability Reporting on the public repository
+  and verify that **Report a vulnerability** is available to reporters.
+  [GitHub configuration guide](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
+- [ ] Set the release version, refresh `uv.lock`, and move the unreleased
+  entries into a dated changelog section.
+- [ ] Confirm the Linux CI matrix passes for the release revision. Verify a
+  fresh systemd install and a live smoke test with Pi and Telegram on the
+  target platform. [Deployment verification](docs/milestone-0-review.md)
+- [ ] Build the deployment bundle from the release commit, verify its
+  checksums, and generate the release SBOM for the locked runtime
+  dependencies. [Deployment guide](docs/deployment.md)

@@ -1,5 +1,11 @@
 # Security
 
+PiTGW is designed for an operator and a small set of trusted users. Telegram
+handles bot messages and replies. The selected model provider receives the
+data Pi submits for inference. Enabled tools or extensions can access local
+resources or send data to other services. Treat each of these components as
+part of the data path when deciding what to share in a prompt.
+
 Authorize numeric Telegram user IDs in private chats. An empty allowlist denies
 all users. Separate Unix users keep the bot credential and gateway state away
 from Pi. The adapter trusts the authenticated gateway's asserted Telegram ID.
@@ -22,10 +28,12 @@ Tools and extensions are disabled by default. When enabled they run with the
 adapter UID and may access its workspace, transcripts and provider
 credentials. They can alter prompts and produce external side effects.
 Authorize users who share the operator's trust boundary. Per-user transcript
-routing prevents accidental history disclosure through PiTGW, while a trusted
-extension can access files available to the adapter UID. Systemd manages the
-service lifecycle and resource limits. Do not allow workload code to escape
-the unit or intentionally detach background work.
+routing keeps conversations separate through PiTGW. Pi processes for all
+users share the adapter's Unix identity, filesystem permissions, and Pi
+profile. An enabled extension can access files available to that identity.
+Deploy workloads with distinct trust boundaries in separate OS isolation
+environments. Systemd manages the service lifecycle and resource limits.
+Keep workload processes inside the unit and avoid detached background work.
 
 Bound IPC framing, in-flight work, process I/O, execution and Telegram input.
 Reject unknown methods and validate operation and generation identifiers.

@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+/wheelhouse/
 
 # Test and tool output
 .pytest_cache/
@@ -14,13 +15,16 @@ dist/
 .coverage.*
 coverage.xml
 htmlcov/
+*.log
 
 # Local credentials and private keys
 .env
 .env.*
 !.env.example
+.envrc
 credentials/
 secrets/
+auth.json
 credentials.toml
 secrets.toml
 *.secret
@@ -40,10 +44,10 @@ id_ed25519
 gateway.toml
 adapter.toml
 rpc.toml
-!/examples/config/gateway.toml
-!/examples/config/rpc.toml
+/.pi/agent/
 *.local.toml
 *.local.conf
+*.local.json
 *.local.service
 *.local.yaml
 *.local.yml
@@ -51,6 +55,8 @@ rpc.toml
 # Local state
 *.db
 *.db-*
+*.sqlite
+*.sqlite-*
 *.sqlite3
 *.sqlite3-*
 *.sock

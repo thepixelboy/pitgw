@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "thepixelboy" }]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Operating System :: POSIX :: Linux",
@@ -23,6 +24,13 @@ dependencies = [
     "markdown-it-py>=4.3,<5",
     "python-telegram-bot>=22.8,<23",
 ]
+
+[project.urls]
+Repository = "https://github.com/thepixelboy/pitgw"
+Documentation = "https://github.com/thepixelboy/pitgw/tree/main/docs"
+Issues = "https://github.com/thepixelboy/pitgw/issues"
+Changelog = "https://github.com/thepixelboy/pitgw/blob/main/CHANGELOG.md"
+Security = "https://github.com/thepixelboy/pitgw/security/policy"
 
 [project.scripts]
 pitgw = "pitgw.cli:gateway_main"
