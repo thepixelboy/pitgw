@@ -38,6 +38,14 @@ conversation continuity, automatic service startup and session persistence
 across a full container reboot. Qualify your own host with the actual Pi
 executable, provider and Telegram bot.
 
+Pre-release live validation also covered managed updates, manual rollback,
+automatic recovery after an injected startup failure, and preservation of
+service state, credentials and persistent data. It exercised Telegram
+conversation continuity and new sessions with a live Pi Agent, external
+model provider and MCP integration. The revised provider failure
+diagnostics and native retry handling were validated with automated RPC
+tests. The live fault injection covered deployment startup and recovery.
+
 ### Check systemd and cgroup v2
 
 Run these checks as root inside the target Linux host or guest. On Debian,
