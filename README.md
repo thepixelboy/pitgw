@@ -18,8 +18,9 @@ the [security model](docs/security.md) for the trust boundaries.
 
 ## Get started
 
-You need Linux with systemd and cgroup v2, CPython 3.12–3.14, Pi Agent
-1.8.0, and a Telegram bot token.
+You need Linux with systemd and cgroup v2, Python 3.12–3.14 (CPython),
+Pi Agent 1.8.0, and a Telegram bot token. The standalone Pi Agent
+distribution requires neither Node.js nor npm.
 
 1. Follow the [deployment guide](docs/deployment.md#install-a-new-deployment).
 2. Set up the [Telegram bot and user allowlist](docs/configuration.md#telegram-bot-and-authorized-users)
