@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build==0.13.13"]
+requires = ["uv_build==0.13.15"]
 build-backend = "uv_build"
 
 [project]
@@ -45,7 +45,7 @@ dev = [
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     "ruff==0.17.6",
-    "uv_build==0.13.13",
+    "uv_build==0.13.15",
 ]
 
 [tool.uv]
