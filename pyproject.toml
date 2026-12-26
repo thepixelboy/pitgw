@@ -39,7 +39,7 @@ pitgw-rpc = "pitgw.cli:rpc_main"
 [dependency-groups]
 dev = [
     "bandit==1.9.4",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "pip-audit==2.10.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
